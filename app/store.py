@@ -60,13 +60,18 @@ class Store:
                     attempts INTEGER NOT NULL DEFAULT 0, available_at REAL NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL, finished_at REAL, error TEXT NOT NULL DEFAULT '',
                     filepath TEXT NOT NULL DEFAULT '', output_dir TEXT NOT NULL,
-                    source_type TEXT NOT NULL DEFAULT 'single'
+                    source_type TEXT NOT NULL DEFAULT 'single', unread INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS manual_jobs_queue ON manual_jobs(status, available_at);
             ''')
+            db.execute('BEGIN IMMEDIATE')
             manual_columns = {row['name'] for row in db.execute('PRAGMA table_info(manual_jobs)')}
             if 'source_type' not in manual_columns:
                 db.execute("ALTER TABLE manual_jobs ADD COLUMN source_type TEXT NOT NULL DEFAULT 'single'")
+            if 'unread' not in manual_columns:
+                db.execute('ALTER TABLE manual_jobs ADD COLUMN unread INTEGER NOT NULL DEFAULT 0')
+                db.execute("""UPDATE manual_jobs SET unread=1
+                    WHERE source_type='playlist_batch' AND status='completed'""")
             job_columns = {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}
             if 'unread' not in job_columns:
                 db.execute('ALTER TABLE jobs ADD COLUMN unread INTEGER NOT NULL DEFAULT 0')
@@ -273,9 +278,10 @@ class Store:
             db.execute(f"UPDATE jobs SET {','.join(k+'=?' for k in fields)} WHERE id=?",
                        (*fields.values(), job_id))
 
-    def mark_job_read(self, job_id):
+    def mark_job_read(self, job_id, *, manual=False):
+        table = 'manual_jobs' if manual else 'jobs'
         with self.connect() as db:
-            result = db.execute('UPDATE jobs SET unread=0 WHERE id=?', (job_id,))
+            result = db.execute(f'UPDATE {table} SET unread=0 WHERE id=?', (job_id,))
             return result.rowcount > 0
 
     def mark_channel_read(self, channel_id):
@@ -374,7 +380,7 @@ class Store:
             return job
 
     def update_manual_job(self, job_id, **fields):
-        allowed = {'status', 'progress', 'stage', 'speed', 'eta', 'available_at', 'finished_at', 'error', 'filepath', 'attempts'}
+        allowed = {'status', 'progress', 'stage', 'speed', 'eta', 'available_at', 'finished_at', 'error', 'filepath', 'attempts', 'unread'}
         if not fields or not fields.keys() <= allowed:
             raise ValueError('Invalid job fields')
         with self.connect() as db:

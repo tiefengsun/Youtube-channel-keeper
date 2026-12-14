@@ -9,7 +9,8 @@ from fastapi.testclient import TestClient
 
 from app.engine import Engine, Interrupted
 from app.main import create_app
-from app.models import BatchChannelScan, playlist_url
+from app.models import BatchChannelScan, ChannelCreate, playlist_url
+from app.store import Store
 
 
 PLAYLIST = 'PLabcdefghijk1234567890'
@@ -98,6 +99,49 @@ def test_whole_playlist_is_not_capped_at_channel_scan_limit(client, monkeypatch)
     token = scan(client, monkeypatch, count=5001)
     result = client.post(f'/api/batch-channel/{token}/jobs', json={'all_videos':True})
     assert result.status_code == 201 and result.json()['added'] == 5001
+
+
+def test_playlist_completion_and_read_are_independent_of_subscription(client, monkeypatch):
+    store, engine = client.app.state.store, client.app.state.engine
+    token = scan(client, monkeypatch, 1)
+    queued = client.post(f'/api/batch-channel/{token}/jobs', json={'all_videos': True})
+    job_id, = queued.json()['ids']
+    assert store.manual_job(job_id)['unread'] == 0
+
+    def finish(*args):
+        engine.stop_event.set()
+        return 'video.mp4'
+
+    monkeypatch.setattr(engine, 'download', finish)
+    engine.download_loop()
+    job = client.get('/api/state').json()['manual_jobs'][0]
+    assert (job['status'], job['unread']) == ('completed', 1)
+
+    channel, = store.add_channels([ChannelCreate(url='@sample', initial_count=1)])
+    store.finish_scan(channel, [{'id': '12345678901', 'title': '订阅视频'}])
+    assert store.jobs()[0]['id'] == job_id
+    store.update_job(job_id, status='completed', unread=1)
+    assert client.post(f'/api/manual/jobs/{job_id}/read').status_code == 200
+    assert client.post('/api/manual/jobs/999/read').status_code == 404
+    assert store.job(job_id)['unread'] == 1
+    assert Store(store.path).manual_job(job_id)['unread'] == 0
+
+
+def test_existing_completed_playlist_jobs_get_a_reminder_once(tmp_path):
+    store = Store(tmp_path / 'legacy.db')
+    with store.connect() as db:
+        db.execute('ALTER TABLE manual_jobs DROP COLUMN unread')
+        for i, (source, status) in enumerate([
+            ('playlist_batch', 'completed'), ('playlist_batch', 'queued'),
+            ('playlist_batch', 'failed'), ('channel_batch', 'completed'), ('single', 'completed'),
+        ], start=1):
+            db.execute("""INSERT INTO manual_jobs
+                (id,video_id,title,format,resolution,created_at,output_dir,source_type,status)
+                VALUES (?,?,'video','mp4',1080,0,'downloads',?,?)""", (i, str(i), source, status))
+    store = Store(store.path)
+    assert {job['id'] for job in store.manual_jobs() if job['unread']} == {1}
+    store.mark_job_read(1, manual=True)
+    assert Store(store.path).manual_job(1)['unread'] == 0
 
 
 def test_playlist_selection_must_belong_to_scan(client, monkeypatch):

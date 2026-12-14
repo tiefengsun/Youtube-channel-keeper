@@ -45,7 +45,17 @@
     </section>
     <section class="page" id="view-batch" hidden>
       <div class="page-heading"><div><div class="eyebrow">CHANNELS &amp; PLAYLISTS</div><h1>成组收藏，一次安排<span class="accent">。</span></h1><p>挑选频道历史视频，或下载播放列表中的全部视频。</p></div></div>
-      <div class="panel batch-panel"><form id="batch-scan-form"><label>下载来源<select name="source"><option value="channel">频道视频</option><option value="playlist">播放列表 · 全部视频</option></select></label><label><span id="batch-url-label">频道链接</span><div class="path-input"><input name="url" required placeholder="https://www.youtube.com/@频道名" autocomplete="off"><button class="button primary" type="submit" id="scan-batch-channel">扫描频道</button></div></label><div class="batch-scan-options"><label id="batch-tab-field">扫描栏目<select name="tab"><option value="videos">普通视频 Videos</option><option value="shorts">短视频 Shorts</option></select></label><small id="batch-source-note">首次读取所选栏目最近 50 条；内容很多时可继续加载，每次增加 50 条，最多保留 5000 条结果。</small></div></form><p id="batch-error" class="inline-error" role="alert" hidden></p></div>
+      <div class="panel batch-panel"><form id="batch-scan-form">
+        <fieldset class="batch-source-picker">
+          <legend>下载来源</legend>
+          <div class="batch-source-buttons">
+            <input type="radio" name="source" value="channel" id="batch-source-channel" checked>
+            <label for="batch-source-channel">频道视频</label>
+            <input type="radio" name="source" value="playlist" id="batch-source-playlist">
+            <label for="batch-source-playlist">播放列表 · 全部视频</label>
+          </div>
+        </fieldset>
+        <label><span id="batch-url-label">频道链接</span><div class="path-input"><input name="url" required placeholder="https://www.youtube.com/@频道名" autocomplete="off"><button class="button primary" type="submit" id="scan-batch-channel">扫描频道</button></div></label><div class="batch-scan-options"><label id="batch-tab-field">扫描栏目<select name="tab"><option value="videos">普通视频 Videos</option><option value="shorts">短视频 Shorts</option></select></label><small id="batch-source-note">首次读取所选栏目最近 50 条；内容很多时可继续加载，每次增加 50 条，最多保留 5000 条结果。</small></div></form><p id="batch-error" class="inline-error" role="alert" hidden></p></div>
       <div id="batch-results" hidden>
         <div class="batch-result-heading"><div><span class="pill">手动挑选</span><h2 id="batch-channel-name"></h2><p id="batch-summary" class="muted"></p></div><label class="search-box batch-search"><span>⌕</span><input id="batch-filter" placeholder="筛选已加载视频…" aria-label="筛选已加载视频"></label></div>
         <form id="batch-download-form" class="panel batch-download-panel"><div class="form-row"><label>文件格式<select name="format"><option value="mp4">MP4 · 通用视频</option><option value="mkv">MKV · 更多编码</option><option value="webm">WebM · 网页视频</option><option value="mp3">MP3 · 仅音频</option><option value="m4a">M4A · 仅音频</option></select></label><label>分辨率上限<select name="resolution"><option value="2160">最高 2160p · 4K</option><option value="1440">最高 1440p · 2K</option><option value="1080" selected>最高 1080p · 全高清</option><option value="720">最高 720p · 高清</option><option value="480">最高 480p</option><option value="360">最高 360p</option><option value="0">不限制 · 可用最高画质</option></select></label></div><p id="batch-destination" class="muted"></p><div class="form-footer"><span class="muted">所选画质是上限，源视频画质较低时自动使用可用最高画质。</span><button class="button" id="enqueue-batch" type="submit" disabled>下载所选视频 ↓</button><button class="button primary" id="enqueue-batch-all" type="submit" hidden>下载播放列表全部视频 ↓</button></div></form>

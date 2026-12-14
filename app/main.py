@@ -518,6 +518,13 @@ def create_app(data_dir=None, run_engine=True):
         with engine.actions:
             return store.clear_finished_jobs()
 
+    @app.post('/api/manual/jobs/{job_id}/read')
+    def mark_manual_job_read(job_id: int):
+        with engine.actions:
+            if not store.mark_job_read(job_id, manual=True):
+                raise HTTPException(404, '任务不存在')
+        return {'ok': True}
+
     @app.post('/api/jobs/{job_id}/read')
     def mark_job_read(job_id: int):
         with engine.actions:
