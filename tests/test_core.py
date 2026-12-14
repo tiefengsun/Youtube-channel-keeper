@@ -648,6 +648,29 @@ def test_successful_subscription_download_is_marked_unread(store, tmp_path, monk
     assert store.channels()[0]['unread_count'] == 1
 
 
+@pytest.mark.parametrize('source,fmt', [('single', 'mp4'), ('channel_batch', 'mp3')])
+def test_new_manual_downloads_are_unread_until_acknowledged(store, tmp_path, monkeypatch, source, fmt):
+    video = {'id': '12345678901', 'title': '测试视频'}
+    if source == 'single':
+        job_id = store.add_manual_job(video['id'], video['title'], '频道', fmt, 720, str(tmp_path))
+    else:
+        batch = store.add_batch_channel_jobs([video], '频道', fmt, 0, str(tmp_path))
+        job_id, = batch['ids']
+    assert store.manual_job(job_id)['unread'] == 0
+    engine = Engine(store)
+
+    def finish(*args):
+        engine.stop_event.set()
+        return str(tmp_path / f'video.{fmt}')
+
+    monkeypatch.setattr(engine, 'download', finish)
+    engine.download_loop()
+    job = store.manual_job(job_id)
+    assert (job['status'], job['unread']) == ('completed', 1)
+    store.mark_job_read(job_id, manual=True)
+    assert Store(store.path).manual_job(job_id)['unread'] == 0
+
+
 def test_worker_does_not_retry_rotated_cookies(store, monkeypatch):
     channel = add(store, 1)
     store.finish_scan(channel, videos(1))
