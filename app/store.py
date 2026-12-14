@@ -315,7 +315,8 @@ class Store:
                     resolution, time.time(), output_dir))
             return cur.lastrowid
 
-    def add_batch_channel_jobs(self, entries, uploader, fmt, resolution, output_dir):
+    def add_batch_channel_jobs(self, entries, uploader, fmt, resolution, output_dir,
+                               source_type='channel_batch'):
         added = []
         skipped = 0
         now = time.time()
@@ -330,9 +331,9 @@ class Store:
                     continue
                 cur = db.execute('''INSERT INTO manual_jobs
                     (video_id,title,uploader,format,resolution,created_at,output_dir,source_type)
-                    VALUES (?,?,?,?,?,?,?,'channel_batch')''',
+                    VALUES (?,?,?,?,?,?,?,?)''',
                     (entry['id'], entry['title'][:500], uploader[:200], fmt,
-                     resolution, now + index * 0.000001, output_dir))
+                     resolution, now + index * 0.000001, output_dir, source_type))
                 added.append(cur.lastrowid)
         return {'ids': added, 'added': len(added), 'skipped': skipped}
 

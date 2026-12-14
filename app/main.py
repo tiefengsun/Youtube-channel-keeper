@@ -165,6 +165,8 @@ def create_app(data_dir=None, run_engine=True):
     def public_batch_scan(token, scan, new_entries=None):
         return {'token': token, 'channel_name': scan['channel_name'],
                 'tab': scan['tab'],
+                'source': scan.get('source', 'channel'),
+                'skipped_unavailable': scan.get('skipped_unavailable', 0),
                 'entries': scan['entries'] if new_entries is None else new_entries,
                 'loaded': len(scan['entries']), 'has_more': scan['has_more'],
                 'expires_at': scan['updated_at'] + 1800}
@@ -345,7 +347,8 @@ def create_app(data_dir=None, run_engine=True):
         try:
             settings = store.settings()
             try:
-                page = engine.inspect_channel_page(data.url, settings, tab=data.tab)
+                page = (engine.inspect_playlist(data.url, settings) if data.source == 'playlist'
+                        else engine.inspect_channel_page(data.url, settings, tab=data.tab))
             except Exception as exc:
                 raise HTTPException(400, engine.safe_error(exc, settings))
         finally:
@@ -354,6 +357,7 @@ def create_app(data_dir=None, run_engine=True):
             prune_batch_scans()
             token = uuid.uuid4().hex
             scan = {'owner': batch_scan_owner(request), 'url': data.url, 'tab': data.tab,
+                    'source': data.source, 'skipped_unavailable': page.get('skipped_unavailable', 0),
                     'channel_name': page['channel_name'], 'entries': page['entries'],
                     'next_start': page['next_start'], 'has_more': page['has_more'],
                     'updated_at': time.time()}
@@ -401,10 +405,14 @@ def create_app(data_dir=None, run_engine=True):
             scan = batch_channel_scans.get(token)
             if not scan or scan['owner'] != batch_scan_owner(request):
                 raise HTTPException(404, '频道扫描结果已过期，请重新扫描')
+            if data.all_videos and scan.get('source') != 'playlist':
+                raise HTTPException(400, '全部下载仅适用于完整读取的播放列表')
             selected = set(data.video_ids)
-            entries = [entry for entry in scan['entries'] if entry['id'] in selected]
-            if len(entries) != len(selected):
+            entries = scan['entries'] if data.all_videos else [e for e in scan['entries'] if e['id'] in selected]
+            if not data.all_videos and len(entries) != len(selected):
                 raise HTTPException(400, '部分视频不在本次扫描结果中，请重新扫描')
+            if not entries:
+                raise HTTPException(400, '列表中没有可下载的视频')
             folder = Path(store.settings()['manual_output_dir']) / safe_channel_name(scan['channel_name'], 0)
             try:
                 folder.mkdir(parents=True, exist_ok=True)
@@ -414,7 +422,8 @@ def create_app(data_dir=None, run_engine=True):
             except OSError as exc:
                 raise HTTPException(400, f'频道下载目录无法写入：{exc}')
             result = store.add_batch_channel_jobs(entries, scan['channel_name'], data.format,
-                                                  data.resolution, str(folder))
+                                                  data.resolution, str(folder),
+                                                  source_type='playlist_batch' if scan.get('source') == 'playlist' else 'channel_batch')
         result['output_dir'] = str(folder)
         return result
 

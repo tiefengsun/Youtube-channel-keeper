@@ -6,6 +6,7 @@ let state, editId = null, deleteId = null, channelFilter = 'all', jobFilter = 'a
 let toastTimer, refreshBusy = false, restarting = false, lastChannels = '', lastJobs = '';
 const pendingChannels = new Set();
 const batchSelected = new Set();
+let batchScanVersion = 0;
 const colors = [['#eaeedf','#748958'],['#f5e9df','#ae845f'],['#e6eef0','#72979b'],['#ede7f2','#9a81ac'],['#f0ebdb','#a48f57']];
 const statuses = {queued:'排队中',downloading:'下载中',retrying:'等待重试',completed:'已完成',failed:'下载失败',cancelled:'已取消'};
 
@@ -42,7 +43,7 @@ function namedVisual(name) {
 function showView(view) {
   $$('.page').forEach(el => el.hidden = el.id !== 'view-' + view);
   $$('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.view === view));
-  $('#page-name').textContent = {channels:'频道订阅',manual:'单条视频',batch:'频道下载',downloads:'下载任务',settings:'偏好设置'}[view];
+  $('#page-name').textContent = {channels:'频道订阅',manual:'单条视频',batch:'批量下载',downloads:'下载任务',settings:'偏好设置'}[view];
   location.hash = view;
 }
 function empty(title, description, action = '') {
@@ -76,7 +77,7 @@ function renderJobs(force = false) {
   const signature = JSON.stringify([state.jobs, state.manual_jobs, jobFilter]);
   if (!force && signature === lastJobs) return;
   lastJobs = signature;
-  const allJobs = [...state.jobs.map(j => ({...j,kind:'channel'})),...(state.manual_jobs||[]).map(j => ({...j,kind:'manual',channel_name:j.source_type==='channel_batch'?j.uploader:'单条视频'}))].sort((a,b) => (b.status==='downloading') - (a.status==='downloading') || b.created_at - a.created_at);
+  const allJobs = [...state.jobs.map(j => ({...j,kind:'channel'})),...(state.manual_jobs||[]).map(j => ({...j,kind:'manual',channel_name:['channel_batch','playlist_batch'].includes(j.source_type)?j.uploader:'单条视频'}))].sort((a,b) => (b.status==='downloading') - (a.status==='downloading') || b.created_at - a.created_at);
   const clearable = allJobs.filter(j => ['completed','failed','cancelled'].includes(j.status)).length;
   $('#clear-jobs').disabled = clearable === 0;
   $('#clear-jobs').textContent = clearable ? `清理记录（${clearable}）` : '清理记录';
@@ -85,7 +86,7 @@ function renderJobs(force = false) {
   $('#job-list').innerHTML = jobs.length ? jobs.map(j => {
     const active = ['queued','downloading','retrying'].includes(j.status);
     const path = j.kind === 'manual' ? `/manual/jobs/${j.id}` : `/jobs/${j.id}`;
-    const source = j.kind === 'channel' ? channelVisual(j.channel_id, j.channel_name) : j.source_type === 'channel_batch' ? namedVisual(j.channel_name) : null;
+    const source = j.kind === 'channel' ? channelVisual(j.channel_id, j.channel_name) : ['channel_batch','playlist_batch'].includes(j.source_type) ? namedVisual(j.channel_name) : null;
     const isUnread = j.kind === 'channel' && j.status === 'completed' && Number(j.unread) === 1;
     const sourceIcon = source ? `<div class="job-icon-wrap"><div class="video-icon channel-source" style="--avatar-bg:${source.bg};--avatar-fg:${source.fg}">${esc(source.initial)}</div>${isUnread ? `<button class="unread-badge job-unread" data-job-read="${j.id}" aria-label="新下载的视频，点击标记为已读" title="新下载，点击清除提醒"></button>` : ''}</div>` : `<div class="video-icon">${['mp3','m4a'].includes(j.format)?'♫':'▷'}</div>`;
     return `<article class="job-card">${sourceIcon}<div><a class="job-title" href="https://www.youtube.com/watch?v=${esc(j.video_id)}" target="_blank" rel="noreferrer">${esc(j.title)}</a><div class="job-meta"><span>${esc(j.channel_name)}</span><span>${j.format.toUpperCase()} · ${quality(j)}</span><span>${timeText(j.created_at)}</span><span>已尝试 ${j.attempts} 次</span></div>${j.status === 'downloading' ? `<div class="progress"><span style="width:${j.progress}%"></span></div><div class="progress-label">${esc(j.stage)} · ${j.progress.toFixed(1)}% ${esc(j.speed)} ${j.eta?'· 剩余 '+esc(j.eta):''}</div>` : ''}${j.status === 'retrying' ? `<div class="progress-label">计划重试：${timeText(j.available_at)}</div>` : ''}${j.filepath ? `<div class="filepath">${esc(j.filepath)}</div>`:''}${j.error?`<details class="card-error" data-error="${j.kind}:${j.id}" ${expanded.has(`${j.kind}:${j.id}`)?'open':''}><summary>查看失败原因</summary><p>${esc(j.error)}</p></details>`:''}</div><div class="job-controls"><span class="pill ${j.status==='failed'?'error':j.status==='cancelled'?'paused':''}">${statuses[j.status]||esc(j.status)}</span>${active?`<button class="button small" data-job-action="cancel" data-kind="${j.kind}" data-id="${j.id}">取消</button>`:''}${['failed','cancelled','retrying'].includes(j.status)?`<button class="button small" data-job-action="retry" data-kind="${j.kind}" data-id="${j.id}">重试</button>`:''}${j.status==='completed'?`<button class="button small" data-job-action="open-folder" data-kind="${j.kind}" data-id="${j.id}">打开文件夹 ↗</button><a class="button small" href="/api${path}/file">获取文件 ↓</a>`:''}</div></article>`;
@@ -111,7 +112,7 @@ function renderSettings() {
   $('#manual-service-warning').hidden = !oldService;
   $('#inspect-video').disabled = oldService;
   $('#manual-destination').textContent = state.settings.manual_output_dir ? '保存位置：' + state.settings.manual_output_dir : '';
-  $('#batch-destination').textContent = state.settings.manual_output_dir ? '保存位置：' + state.settings.manual_output_dir + ' / 频道名' : '';
+  renderBatchDestination();
   renderRuntimeReport();
 }
 function renderRuntimeReport() {
@@ -515,19 +516,43 @@ function batchDuration(seconds) {
   const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds % 3600 / 60), secs = Math.floor(seconds % 60);
   return hours ? `${hours}:${String(minutes).padStart(2,'0')}:${String(secs).padStart(2,'0')}` : `${minutes}:${String(secs).padStart(2,'0')}`;
 }
+function renderBatchDestination() {
+  if (!state) return;
+  const name = $('#batch-scan-form').elements.source.value === 'playlist' ? '播放列表名' : '频道名';
+  $('#batch-destination').textContent = state.settings.manual_output_dir ? `保存位置：${state.settings.manual_output_dir} / ${name}` : '';
+}
+function resetBatchScan() {
+  batchScanVersion++; batchSession = null; batchSelected.clear(); $('#batch-results').hidden = true;
+}
+function syncBatchSource() {
+  resetBatchScan();
+  const form = $('#batch-scan-form'), playlist = form.elements.source.value === 'playlist';
+  $('#batch-url-label').textContent = playlist ? '播放列表链接' : '频道链接';
+  form.elements.url.placeholder = playlist ? 'https://www.youtube.com/playlist?list=…' : 'https://www.youtube.com/@频道名';
+  $('#batch-tab-field').hidden = playlist;
+  $('#scan-batch-channel').textContent = playlist ? '读取播放列表' : '扫描频道';
+  $('#batch-source-note').textContent = playlist ? '粘贴频道中某个播放列表的分享链接，或带 list= 的视频链接。完整读取后可一键下载全部；大列表可能需要几分钟。已删除、私密占位和正在直播的视频会跳过。' : '首次读取所选栏目最近 50 条；内容很多时可继续加载，每次增加 50 条，最多保留 5000 条结果。';
+  $('#batch-error').hidden = true; renderBatchDestination();
+}
 function renderBatchVideos() {
   if (!batchSession) return;
   const query = $('#batch-filter').value.trim().toLowerCase();
   const matches = batchSession.entries.filter(entry => entry.title.toLowerCase().includes(query));
   const visible = matches.slice(0, 200);
   $('#batch-channel-name').textContent = batchSession.channel_name;
-  const tabName = batchSession.tab === 'shorts' ? 'Shorts' : '普通视频';
-  $('#batch-summary').textContent = `${tabName} · 已加载 ${batchSession.loaded} 条 · 每次继续加载 50 条 · 结果保留 30 分钟`;
+  const playlist = batchSession.source === 'playlist';
+  const tabName = playlist ? '播放列表' : batchSession.tab === 'shorts' ? 'Shorts' : '普通视频';
+  const skipped = batchSession.skipped_unavailable ? ` · 跳过 ${batchSession.skipped_unavailable} 条不可用内容` : '';
+  $('#batch-summary').textContent = playlist ? `${tabName} · 已完整读取 ${batchSession.loaded} 条视频${skipped} · 结果保留 30 分钟` : `${tabName} · 已加载 ${batchSession.loaded} 条 · 每次继续加载 50 条 · 结果保留 30 分钟`;
   $('#batch-selected-count').textContent = `已选 ${batchSelected.size} 条`;
   $('#enqueue-batch').disabled = !batchSelected.size;
+  $('#enqueue-batch-all').hidden = !playlist;
+  $('#enqueue-batch-all').disabled = !batchSession.loaded;
+  $('#enqueue-batch-all').textContent = `下载全部 ${batchSession.loaded} 条视频 ↓`;
+  $('#batch-select-all').textContent = batchSession.loaded > 5000 ? '全选前 5000 条' : playlist ? '全选列表' : '全选已加载';
   $('#batch-load-more').hidden = !batchSession.has_more;
   const displayNote = matches.length > 200 ? `；当前显示前 200 条，请用标题筛选其余 ${matches.length - 200} 条` : '';
-  $('#batch-limit-note').textContent = (batchSession.loaded >= 5000 ? '已达到单次扫描上限 5000 条' : batchSession.has_more ? '只在需要时继续加载，避免大频道扫描过久' : '已读取到频道列表末尾') + displayNote;
+  $('#batch-limit-note').textContent = (playlist ? '已完整读取播放列表；全部下载包括未在当前页面显示的视频' : batchSession.loaded >= 5000 ? '已达到单次扫描上限 5000 条' : batchSession.has_more ? '只在需要时继续加载，避免大频道扫描过久' : '已读取到频道列表末尾') + displayNote;
   $('#batch-video-list').innerHTML = visible.length ? visible.map(entry => `<label class="batch-video-row"><input type="checkbox" value="${esc(entry.id)}" ${batchSelected.has(entry.id)?'checked':''}><span class="batch-video-mark">${batchSession.tab==='shorts'?'S':'▷'}</span><span class="batch-video-content"><a href="https://www.youtube.com/${batchSession.tab==='shorts'?'shorts/':'watch?v='}${esc(entry.id)}" target="_blank" rel="noreferrer">${esc(entry.title)}</a><small>${batchDate(entry)} · ${batchDuration(entry.duration)}</small></span></label>`).join('') : `<div class="batch-empty">${query?'没有匹配已加载内容的标题':batchSession.tab==='shorts'?'这一批没有可下载的 Shorts':'这一批没有可下载的普通视频'}</div>`;
 }
 $('#batch-scan-form').addEventListener('submit', async e => {
@@ -535,18 +560,25 @@ $('#batch-scan-form').addEventListener('submit', async e => {
   const button = $('#scan-batch-channel'), error = $('#batch-error');
   button.disabled = true; button.textContent = '正在读取…'; error.hidden = true;
   $('#batch-results').hidden = true; batchSession = null; batchSelected.clear();
+  const version = ++batchScanVersion, form = e.currentTarget, playlist = form.elements.source.value === 'playlist';
   try {
-    batchSession = await api('/batch-channel/scan', 'POST', {url:e.currentTarget.elements.url.value.trim(),tab:e.currentTarget.elements.tab.value}, 200000);
+    const result = await api('/batch-channel/scan', 'POST', {url:form.elements.url.value.trim(),tab:form.elements.tab.value,source:form.elements.source.value}, playlist ? 920000 : 200000);
+    if (version !== batchScanVersion) return;
+    batchSession = result;
     $('#batch-filter').value = ''; $('#batch-results').hidden = false; renderBatchVideos();
-    toast(`已读取 ${batchSession.loaded} 条${batchSession.tab==='shorts'?' Shorts':'普通视频'}`);
-  } catch(errorValue) { error.textContent = errorValue.name === 'TimeoutError' ? '频道读取超时，请检查网络或代理' : errorValue.message; error.hidden = false; }
-  finally { button.disabled = false; button.textContent = '扫描频道'; }
+    toast(`已读取 ${batchSession.loaded} 条${playlist?'播放列表视频':batchSession.tab==='shorts'?' Shorts':'普通视频'}`);
+  } catch(errorValue) { if (version === batchScanVersion) { error.textContent = errorValue.name === 'TimeoutError' ? '读取超时，请检查网络或代理' : errorValue.message; error.hidden = false; } }
+  finally { button.disabled = false; button.textContent = form.elements.source.value === 'playlist' ? '读取播放列表' : '扫描频道'; }
 });
 $('#batch-scan-form').elements.url.addEventListener('input', () => {
-  batchSession = null; batchSelected.clear(); $('#batch-results').hidden = true;
+  const form = $('#batch-scan-form');
+  if (/[?&]list=/.test(form.elements.url.value) && form.elements.source.value !== 'playlist') {
+    form.elements.source.value = 'playlist'; syncBatchSource();
+  } else resetBatchScan();
 });
+$('#batch-scan-form').elements.source.addEventListener('change', syncBatchSource);
 $('#batch-scan-form').elements.tab.addEventListener('change', () => {
-  batchSession = null; batchSelected.clear(); $('#batch-results').hidden = true;
+  resetBatchScan();
 });
 $('#batch-load-more').addEventListener('click', async e => {
   if (!batchSession) return;
@@ -565,7 +597,7 @@ $('#batch-video-list').addEventListener('change', e => {
 });
 $('#batch-select-all').addEventListener('click', () => {
   if (!batchSession) return;
-  batchSession.entries.forEach(entry => batchSelected.add(entry.id)); renderBatchVideos();
+  batchSession.entries.slice(0, 5000).forEach(entry => batchSelected.add(entry.id)); renderBatchVideos();
 });
 $('#batch-clear').addEventListener('click', () => { batchSelected.clear(); renderBatchVideos(); });
 $('#batch-filter').addEventListener('input', renderBatchVideos);
@@ -573,15 +605,19 @@ $('#batch-download-form').elements.format.addEventListener('change', e => {
   $('#batch-download-form').elements.resolution.disabled = ['mp3','m4a'].includes(e.target.value);
 });
 $('#batch-download-form').addEventListener('submit', async e => {
-  e.preventDefault(); if (!batchSession || !batchSelected.size) return;
-  const form = e.currentTarget, button = $('#enqueue-batch'); button.disabled = true; button.textContent = '正在加入队列…';
+  e.preventDefault();
+  const allVideos = e.submitter?.id === 'enqueue-batch-all';
+  if (!batchSession || (allVideos ? batchSession.source !== 'playlist' || !batchSession.loaded : !batchSelected.size)) return;
+  const form = e.currentTarget, button = e.submitter || $('#enqueue-batch');
+  $('#enqueue-batch').disabled = true; $('#enqueue-batch-all').disabled = true; button.textContent = '正在加入队列…';
   try {
-    const result = await api(`/batch-channel/${batchSession.token}/jobs`, 'POST', {video_ids:[...batchSelected],format:form.elements.format.value,resolution:Number(form.elements.resolution.value)}, 60000);
+    const selection = allVideos ? {all_videos:true} : {video_ids:[...batchSelected]};
+    const result = await api(`/batch-channel/${batchSession.token}/jobs`, 'POST', {...selection,format:form.elements.format.value,resolution:Number(form.elements.resolution.value)}, 60000);
     batchSelected.clear();
     const skipped = result.skipped ? `，${result.skipped} 条已在任务中并跳过` : '';
     toast(`已加入 ${result.added} 个下载任务${skipped}`); await refresh(); showView('downloads');
   } catch(error) { toast(error.message, true); }
-  finally { button.disabled = false; button.textContent = '下载所选视频 ↓'; }
+  finally { $('#enqueue-batch').textContent = '下载所选视频 ↓'; renderBatchVideos(); }
 });
 window.addEventListener('hashchange', () => { const view = location.hash.slice(1); if (['channels','manual','batch','downloads','settings'].includes(view)) showView(view); });
 showView(['channels','manual','batch','downloads','settings'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'channels');

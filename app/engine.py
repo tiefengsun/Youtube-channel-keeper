@@ -245,6 +245,51 @@ class Engine:
             finally:
                 kill_process(process)
 
+    def inspect_playlist(self, url, settings):
+        """Read the entire fixed playlist before allowing any jobs to be queued."""
+        with isolated_cookies(settings) as process_settings:
+            args = base_command(process_settings) + ['--flat-playlist', '--dump-single-json',
+                '--skip-download', '--yes-playlist', '--no-lazy-playlist', '--abort-on-error', '--', url]
+            process = self.spawn(args)
+            started = time.monotonic()
+            try:
+                while True:
+                    if self.stop_event.is_set():
+                        raise Interrupted()
+                    if time.monotonic() - started > 900:
+                        raise RuntimeError('播放列表读取超过 15 分钟，请检查网络后重试；未创建下载任务')
+                    try:
+                        stdout, stderr = process.communicate(timeout=0.5)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                if process.returncode:
+                    raise RuntimeError(stderr.strip() or '播放列表读取失败，未创建下载任务')
+                data = json.loads(stdout)
+                raw = data.get('entries')
+                if not isinstance(raw, list) or any(not isinstance(e, dict) for e in raw):
+                    raise RuntimeError('播放列表返回了不完整的视频列表，请重新读取')
+                entries, known, skipped = [], set(), 0
+                for entry in raw:
+                    video_id = str(entry.get('id') or '')
+                    if (not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id)
+                            or entry.get('title') in ('[Deleted video]', '[Private video]')
+                            or entry.get('live_status') in ('is_upcoming', 'is_live', 'post_live')):
+                        skipped += 1
+                        continue
+                    if video_id in known:
+                        continue
+                    known.add(video_id)
+                    entries.append({'id': video_id, 'title': entry.get('title') or video_id,
+                        'duration': entry.get('duration'),
+                        'timestamp': entry.get('timestamp') or entry.get('release_timestamp'),
+                        'upload_date': entry.get('upload_date') or entry.get('release_date') or ''})
+                return {'channel_name': str(data.get('title') or data.get('id') or '播放列表')[:200],
+                        'entries': entries, 'next_start': 0, 'has_more': False,
+                        'skipped_unavailable': skipped}
+            finally:
+                kill_process(process)
+
     def _scan_channel(self, channel, settings):
         args = base_command(settings) + ['--flat-playlist', '--dump-single-json',
             '--skip-download', '--no-lazy-playlist', '--abort-on-error']

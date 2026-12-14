@@ -1,6 +1,6 @@
 from pathlib import Path
 from typing import Literal
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 import re
 import time
 
@@ -61,16 +61,53 @@ class ManualDownload(BaseModel):
     _url = field_validator('url')(video_url)
 
 
+def playlist_url(value: str) -> str:
+    value = value.strip()
+    if value.startswith(('youtube.com/', 'www.youtube.com/', 'm.youtube.com/', 'youtu.be/')):
+        value = 'https://' + value
+    parts = urlsplit(value)
+    if (parts.scheme != 'https' or parts.hostname not in
+            ('youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be')
+            or parts.username or parts.password or parts.port not in (None, 443)):
+        raise ValueError('请填写 YouTube 播放列表链接')
+    if parts.hostname == 'youtu.be':
+        valid_path = bool(re.fullmatch(r'/[A-Za-z0-9_-]{11}', parts.path))
+    else:
+        valid_path = parts.path in ('/playlist', '/watch')
+    ids = parse_qs(parts.query).get('list', [])
+    if not valid_path or len(ids) != 1 or not re.fullmatch(r'[A-Za-z0-9_-]{10,100}', ids[0]):
+        raise ValueError('链接中需要包含有效的 list 播放列表编号')
+    if ids[0].startswith('RD'):
+        raise ValueError('不支持动态合辑（Mix），请使用固定播放列表链接')
+    return 'https://www.youtube.com/playlist?list=' + ids[0]
+
+
 class BatchChannelScan(BaseModel):
     url: str
     tab: Literal['videos', 'shorts'] = 'videos'
-    _url = field_validator('url')(channel_url)
+    source: Literal['channel', 'playlist'] = 'channel'
+
+    @model_validator(mode='after')
+    def normalize_source(self):
+        self.url = playlist_url(self.url) if self.source == 'playlist' else channel_url(self.url)
+        if self.source == 'playlist':
+            self.tab = 'videos'
+        return self
 
 
 class BatchChannelDownload(BaseModel):
-    video_ids: list[str] = Field(min_length=1, max_length=5000)
+    video_ids: list[str] = Field(default_factory=list, max_length=5000)
+    all_videos: bool = False
     format: Format = 'mp4'
     resolution: Resolution = 1080
+
+    @model_validator(mode='after')
+    def selection(self):
+        if self.all_videos and self.video_ids:
+            raise ValueError('全部下载与选择视频不能同时指定')
+        if not self.all_videos and not self.video_ids:
+            raise ValueError('请选择视频或下载整个播放列表')
+        return self
 
     @field_validator('video_ids')
     @classmethod
