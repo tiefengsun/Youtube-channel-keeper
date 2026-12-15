@@ -63,6 +63,26 @@ class Store:
                     source_type TEXT NOT NULL DEFAULT 'single', unread INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS manual_jobs_queue ON manual_jobs(status, available_at);
+                CREATE TABLE IF NOT EXISTS scan_queue (
+                    channel_id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
+                    full_scan INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS scan_plans (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, next_run REAL NOT NULL,
+                    timing TEXT NOT NULL, full_scan INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS scan_targets (
+                    plan_id INTEGER NOT NULL REFERENCES scan_plans(id) ON DELETE CASCADE,
+                    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                    PRIMARY KEY(plan_id, channel_id)
+                );
+                CREATE TABLE IF NOT EXISTS scheduler (
+                    id INTEGER PRIMARY KEY CHECK(id=1), last_start REAL NOT NULL DEFAULT 0,
+                    cooldown_until REAL NOT NULL DEFAULT 0, strikes INTEGER NOT NULL DEFAULT 0,
+                    done INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+                    all_channels INTEGER NOT NULL DEFAULT 0, last_finish REAL NOT NULL DEFAULT 0
+                );
+                INSERT OR IGNORE INTO scheduler(id) VALUES (1);
             ''')
             db.execute('BEGIN IMMEDIATE')
             manual_columns = {row['name'] for row in db.execute('PRAGMA table_info(manual_jobs)')}
@@ -76,6 +96,13 @@ class Store:
             if 'unread' not in job_columns:
                 db.execute('ALTER TABLE jobs ADD COLUMN unread INTEGER NOT NULL DEFAULT 0')
             db.execute('INSERT OR IGNORE INTO settings VALUES (1, ?)', (Settings().model_dump_json(),))
+            saved = json.loads(db.execute('SELECT value FROM settings WHERE id=1').fetchone()[0])
+            if 'concurrent_scans' not in saved:
+                # Upgrade the previous full-scan default once. Keep custom depth limits.
+                if saved.get('scan_depth') == 0:
+                    saved['scan_depth'] = Settings().scan_depth
+                db.execute('UPDATE settings SET value=? WHERE id=1',
+                           (json.dumps({**Settings().model_dump(), **saved}),))
             if not db.execute('SELECT 1 FROM admin_auth WHERE id=1').fetchone():
                 salt, digest = new_password_record('keeper')
                 db.execute('INSERT OR IGNORE INTO admin_auth VALUES (1, ?, ?, ?, 1)', ('keeper', salt, digest))
@@ -108,7 +135,7 @@ class Store:
         with self.connect() as db:
             row = db.execute('SELECT username,salt,password_hash FROM admin_auth WHERE id=1').fetchone()
         valid_password = verify_password(password, row['salt'], row['password_hash'])
-        return secrets.compare_digest(username, row['username']) and valid_password
+        return secrets.compare_digest(username.encode('utf-8'), row['username'].encode('utf-8')) and valid_password
 
     def create_session(self):
         token = secrets.token_urlsafe(32)
@@ -150,11 +177,11 @@ class Store:
 
     def channels(self):
         with self.connect() as db:
-            return [dict(r) for r in db.execute('''SELECT c.*,
+            return [dict(r) for r in db.execute('''SELECT c.*, q.full_scan,
                 (SELECT COUNT(*) FROM videos v WHERE v.channel_id=c.id) AS video_count,
                 (SELECT COUNT(*) FROM jobs j WHERE j.channel_id=c.id
                     AND j.status='completed' AND j.unread=1) AS unread_count
-                FROM channels c ORDER BY c.id DESC''')]
+                FROM channels c LEFT JOIN scan_queue q ON q.channel_id=c.id ORDER BY c.id DESC''')]
 
     def channel(self, channel_id):
         with self.connect() as db:
@@ -183,26 +210,148 @@ class Store:
         with self.connect() as db:
             db.execute(f'''UPDATE channels SET name=?,interval_minutes=?,format=?,resolution=?,enabled=?,
                 next_scan={next_scan} WHERE id=?''', values)
+            if not data.enabled or data.schedule_mode == 'scheduled':
+                db.execute('DELETE FROM scan_queue WHERE channel_id=? AND NOT EXISTS '
+                           '(SELECT 1 FROM channels WHERE id=? AND scanning=1)', (channel_id, channel_id))
 
     def remove_channel(self, channel_id):
         with self.connect() as db:
             db.execute('DELETE FROM channels WHERE id=?', (channel_id,))
+            db.execute('DELETE FROM scan_plans WHERE NOT EXISTS '
+                       '(SELECT 1 FROM scan_targets WHERE plan_id=scan_plans.id)')
 
-    def request_scan(self, channel_id=None):
+    def scan_plans(self):
         with self.connect() as db:
-            if channel_id is None:
-                db.execute('UPDATE channels SET next_scan=0 WHERE enabled=1 AND scanning=0')
-            else:
-                db.execute('UPDATE channels SET next_scan=0 WHERE id=? AND scanning=0', (channel_id,))
+            plans = {}
+            for row in db.execute('''SELECT p.*, t.channel_id FROM scan_plans p
+                    JOIN scan_targets t ON t.plan_id=p.id ORDER BY p.next_run,p.id,t.channel_id'''):
+                if row['id'] not in plans:
+                    plans[row['id']] = dict(id=row['id'], next_run=row['next_run'],
+                        timing=row['timing'], full=bool(row['full_scan']), channel_ids=[])
+                plans[row['id']]['channel_ids'].append(row['channel_id'])
+            return list(plans.values())
 
-    def claim_scan(self):
+    def cancel_scan_plan(self, plan_id):
+        with self.connect() as db:
+            return db.execute('DELETE FROM scan_plans WHERE id=?', (plan_id,)).rowcount
+
+    def submit_scan(self, data):
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('''SELECT * FROM channels WHERE enabled=1 AND scanning=0 AND next_scan<=?
-                ORDER BY next_scan,id LIMIT 1''', (time.time(),)).fetchone()
+            enabled = {row[0] for row in db.execute('SELECT id FROM channels WHERE enabled=1')}
+            if not enabled.issuperset(data.channel_ids):
+                raise ValueError('所选频道已暂停或移除，请重新选择')
+            if data.timing == 'now':
+                if db.execute('SELECT 1 FROM scan_queue LIMIT 1').fetchone():
+                    raise ValueError('请等待本轮扫描结束')
+                db.execute('UPDATE scheduler SET done=0,failed=0,last_finish=0,all_channels=1')
+                db.executemany('INSERT INTO scan_queue(channel_id,full_scan) VALUES (?,?)',
+                               [(cid, data.full) for cid in data.channel_ids])
+                return {'queued': len(data.channel_ids)}
+            plan_id = db.execute('INSERT INTO scan_plans(next_run,timing,full_scan) VALUES (?,?,?)',
+                                 (data.start_at, data.timing, data.full)).lastrowid
+            db.executemany('INSERT INTO scan_targets(plan_id,channel_id) VALUES (?,?)',
+                           [(plan_id, cid) for cid in data.channel_ids])
+            return {'id': plan_id}
+
+    @staticmethod
+    def _enqueue_due_plans(db, now):
+        # Move due plans and advance their clocks in the same transaction as the claim.
+        plans = db.execute('SELECT * FROM scan_plans WHERE next_run<=?', (now,)).fetchall()
+        if not plans:
+            return
+        db.execute('''INSERT INTO scan_queue(channel_id,full_scan)
+            SELECT c.id,MAX(p.full_scan) FROM scan_plans p
+            JOIN scan_targets t ON t.plan_id=p.id JOIN channels c ON c.id=t.channel_id
+            WHERE p.next_run<=? AND c.enabled=1 GROUP BY c.id''', (now,))
+        for plan in plans:
+            if plan['timing'] == 'once':
+                db.execute('DELETE FROM scan_plans WHERE id=?', (plan['id'],))
+            else:
+                period = 86400 if plan['timing'] == 'daily' else 7 * 86400
+                skipped = int((now - plan['next_run']) // period)
+                next_run = plan['next_run'] + (skipped + 1) * period
+                db.execute('UPDATE scan_plans SET next_run=? WHERE id=?', (next_run, plan['id']))
+
+    def scan_status(self):
+        with self.connect() as db:
+            return dict(db.execute('''SELECT s.*, (SELECT COUNT(*) FROM scan_queue) AS remaining,
+                (SELECT COUNT(*) FROM channels WHERE scanning=1) AS running FROM scheduler s''').fetchone())
+
+    def cooldown_until(self):
+        with self.connect() as db:
+            return db.execute('SELECT cooldown_until FROM scheduler').fetchone()[0]
+
+    def rate_limited(self, minutes, channel_id=None):
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            now = time.time()
+            until, strikes = db.execute('SELECT cooldown_until,strikes FROM scheduler').fetchone()
+            # Concurrent errors during one pause count as a single incident.
+            if until <= now:
+                if now - until >= 3600:
+                    strikes = 0
+                until = now + min(60, minutes * 2 ** min(strikes, 6)) * 60
+                db.execute('UPDATE scheduler SET cooldown_until=?,strikes=?', (until, strikes + 1))
+            if channel_id is not None:
+                db.execute("UPDATE channels SET scanning=0,error='YouTube 限流（HTTP 429），等待重试' WHERE id=?",
+                           (channel_id,))
+                db.execute('DELETE FROM scan_queue WHERE channel_id IN (SELECT id FROM channels WHERE enabled=0 AND scanning=0)')
+            return until
+
+    def release_scan(self, channel_id):
+        with self.connect() as db:
+            db.execute('UPDATE channels SET scanning=0 WHERE id=?', (channel_id,))
+            db.execute('DELETE FROM scan_queue WHERE channel_id IN (SELECT id FROM channels WHERE enabled=0 AND scanning=0)')
+
+    def request_scan(self, channel_id=None, *, full=False):
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            busy = db.execute('SELECT 1 FROM scan_queue LIMIT 1').fetchone()
+            if busy and (channel_id is None or db.execute('SELECT all_channels FROM scheduler').fetchone()[0]):
+                return None
+            if not busy:
+                db.execute('UPDATE scheduler SET done=0,failed=0,last_finish=0,all_channels=?',
+                           (channel_id is None,))
+            if channel_id is None:
+                result = db.execute('INSERT INTO scan_queue SELECT id,? FROM channels WHERE enabled=1', (full,))
+                db.execute('UPDATE channels SET next_scan=0 WHERE enabled=1')
+            else:
+                result = db.execute('''INSERT OR IGNORE INTO scan_queue
+                    SELECT id,? FROM channels WHERE id=? AND enabled=1 AND scanning=0''', (full, channel_id))
+                if result.rowcount:
+                    db.execute('UPDATE channels SET next_scan=0 WHERE id=?', (channel_id,))
+            return result.rowcount
+
+    def claim_scan(self, settings=None):
+        settings = settings or self.settings()
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            now = time.time()
+            schedule = db.execute('SELECT * FROM scheduler').fetchone()
+            if (settings['paused'] or schedule['cooldown_until'] > now
+                    or now - schedule['last_start'] < settings['scan_interval_seconds']
+                    or db.execute('SELECT COUNT(*) FROM channels WHERE scanning=1').fetchone()[0]
+                    >= settings['concurrent_scans']):
+                return None
+            if not db.execute('SELECT 1 FROM scan_queue LIMIT 1').fetchone():
+                self._enqueue_due_plans(db, now)
+                db.execute('''INSERT OR IGNORE INTO scan_queue(channel_id) SELECT id FROM channels
+                    WHERE enabled=1 AND scanning=0 AND next_scan<=?''', (now,))
+                if not db.execute('SELECT 1 FROM scan_queue LIMIT 1').fetchone():
+                    return None
+                db.execute('UPDATE scheduler SET done=0,failed=0,last_finish=0,all_channels=0')
+            row = db.execute('''SELECT c.*,q.full_scan FROM channels c JOIN scan_queue q ON q.channel_id=c.id
+                WHERE c.enabled=1 AND c.scanning=0 ORDER BY c.next_scan,c.id LIMIT 1''').fetchone()
             if row:
                 db.execute('UPDATE channels SET scanning=1 WHERE id=?', (row['id'],))
+                db.execute('UPDATE scheduler SET last_start=?', (now,))
             return dict(row) if row else None
+
+    @staticmethod
+    def _complete_scan(db, channel_id, failed=False):
+        if db.execute('DELETE FROM scan_queue WHERE channel_id=?', (channel_id,)).rowcount:
+            db.execute('UPDATE scheduler SET done=done+1,failed=failed+?,last_finish=?', (failed, time.time()))
 
     def finish_scan(self, channel_id, entries, channel_name=''):
         now = time.time()
@@ -235,10 +384,12 @@ class Store:
                 name = channel_name[:120]
             db.execute('''UPDATE channels SET initialized=1,scanning=0,error='',last_scan=?,next_scan=?,name=?
                 WHERE id=?''', (now, now + channel['interval_minutes'] * 60, name, channel_id))
+            self._complete_scan(db, channel_id)
         return added
 
     def scan_error(self, channel_id, error):
         with self.connect() as db:
+            self._complete_scan(db, channel_id, failed=True)
             if error.startswith('Cookies 已失效'):
                 db.execute('UPDATE channels SET scanning=0,error=?,next_scan=? WHERE id=?',
                            (error[-2000:], 32503680000, channel_id))
@@ -255,19 +406,6 @@ class Store:
     def job(self, job_id):
         with self.connect() as db:
             row = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
-            return dict(row) if row else None
-
-    def claim_job(self):
-        with self.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
-            row = db.execute('''SELECT j.*,c.name AS channel_name,c.url AS channel_url
-                FROM jobs j JOIN channels c ON c.id=j.channel_id
-                WHERE j.status IN ('queued','retrying') AND j.available_at<=? AND c.enabled=1
-                ORDER BY j.id LIMIT 1''', (time.time(),)).fetchone()
-            if row:
-                db.execute("UPDATE jobs SET status='downloading',attempts=attempts+1,error='',stage='正在解析',progress=0 WHERE id=?", (row['id'],))
-                row = dict(row)
-                row['attempts'] += 1
             return dict(row) if row else None
 
     def update_job(self, job_id, **fields):
@@ -343,23 +481,13 @@ class Store:
                 added.append(cur.lastrowid)
         return {'ids': added, 'added': len(added), 'skipped': skipped}
 
-    def claim_manual_job(self):
-        with self.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
-            row = db.execute('''SELECT * FROM manual_jobs WHERE status IN ('queued','retrying')
-                AND available_at<=? ORDER BY id LIMIT 1''', (time.time(),)).fetchone()
-            if row:
-                db.execute("UPDATE manual_jobs SET status='downloading',attempts=attempts+1,error='',stage='正在解析',progress=0 WHERE id=?", (row['id'],))
-                row = dict(row)
-                row['attempts'] += 1
-                row['kind'] = 'manual'
-            return row
-
     def claim_next_job(self):
         """Claim the oldest eligible manual or channel job in one transaction."""
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             now = time.time()
+            if db.execute('SELECT cooldown_until FROM scheduler').fetchone()[0] > now:
+                return None
             manual = db.execute('''SELECT * FROM manual_jobs WHERE status IN ('queued','retrying')
                 AND available_at<=? ORDER BY created_at,id LIMIT 1''', (now,)).fetchone()
             channel = db.execute('''SELECT j.*,c.name AS channel_name,c.url AS channel_url FROM jobs j
@@ -414,5 +542,6 @@ class Store:
     def recover(self):
         with self.connect() as db:
             db.execute('UPDATE channels SET scanning=0')
+            db.execute('DELETE FROM scan_queue WHERE channel_id IN (SELECT id FROM channels WHERE enabled=0)')
             db.execute("UPDATE jobs SET status='queued',progress=0,stage='重启后恢复',attempts=MAX(0,attempts-1) WHERE status='downloading'")
             db.execute("UPDATE manual_jobs SET status='queued',progress=0,stage='重启后恢复',attempts=MAX(0,attempts-1) WHERE status='downloading'")

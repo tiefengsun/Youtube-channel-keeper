@@ -118,6 +118,34 @@ button:disabled, select:disabled { cursor: not-allowed; opacity: .52; }
 .page-heading { margin-bottom: 24px; }
 .page-heading p, .panel-heading p { margin-top: 7px; font-size: 14px; color: var(--muted); }
 .toolbar { gap: 10px; }
+.scan-actions { display: flex; }
+#scan-all { border-radius: 9px 0 0 9px; padding-right: 10px; }
+#full-scan { border-radius: 0 9px 9px 0; padding: 0 6px; margin-left: -1px; }
+.scan-actions button:focus-visible { position: relative; z-index: 1; }
+.scan-progress { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.scan-progress progress { flex: 1 1 120px; height: 8px; accent-color: var(--blue); }
+#next-plan { margin: 0 0 16px; font-size: 13px; text-align: left; }
+.target-label { font-weight: 550; color: var(--text); margin-bottom: 8px; }
+#scan-picker { border: 1px solid #d7deea; border-radius: 9px; margin-bottom: 18px; }
+#scan-picker summary, .picker-tools, .plan-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px;
+}
+#scan-picker summary::after {
+  content: ""; width: 7px; height: 7px; margin-right: 5px; flex: none;
+  border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg);
+}
+#scan-picker[open] summary::after { transform: rotate(225deg); }
+#scan-picker label { display: flex; align-items: center; gap: 10px; margin: 0; cursor: pointer; overflow-wrap: anywhere; }
+#scan-picker input { flex: none; }
+.picker-tools { background: var(--canvas); }
+#scan-targets { max-height: min(210px, 28dvh); overflow-y: auto; }
+#scan-targets label { padding: 10px 12px; font-weight: 400; }
+#scan-targets label:hover { background: var(--tint); }
+#scan-selection, .plan-row div { min-width: 0; overflow-wrap: anywhere; }
+#saved-plans { margin: 0 0 16px; }
+#saved-plans h3 { font-size: 14px; margin-bottom: 8px; }
+.plan-row { padding-inline: 0; border-top: 1px solid var(--line); font-size: 13px; }
+.plan-row small { display: block; }
 .stats, .panel, .channel-card, .job-card, .batch-video-list, .empty, .login-card {
   background: #fff; border-radius: 16px; border: 1px solid var(--line); box-shadow: var(--shadow); min-width: 0;
 }

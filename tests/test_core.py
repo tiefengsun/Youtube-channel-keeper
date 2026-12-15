@@ -67,13 +67,13 @@ def test_recovery_and_disabled_channel(store):
     channel = add(store, 1)
     store.claim_scan()
     store.finish_scan(channel, videos(1))
-    job = store.claim_job()
+    job = store.claim_next_job()
     assert job['attempts'] == 1
     store.recover()
     assert store.job(job['id'])['status'] == 'queued'
     assert store.job(job['id'])['attempts'] == 0
     store.update_channel(channel, ChannelEdit(name='sample',interval_minutes=60,format='mkv',resolution=720,enabled=False))
-    assert store.claim_job() is None
+    assert store.claim_next_job() is None
     assert store.claim_scan() is None
 
 
@@ -81,7 +81,7 @@ def test_atomic_claim_prevents_duplicate_download(store):
     channel = add(store, 1)
     store.finish_scan(channel, videos(1))
     results = []
-    threads = [threading.Thread(target=lambda: results.append(store.claim_job())) for _ in range(8)]
+    threads = [threading.Thread(target=lambda: results.append(store.claim_next_job())) for _ in range(8)]
     for thread in threads: thread.start()
     for thread in threads: thread.join()
     assert sum(j is not None for j in results) == 1
@@ -290,6 +290,23 @@ def test_batch_channel_scan_pagination_and_enqueue(client, tmp_path, monkeypatch
     assert {job['source_type'] for job in jobs} == {'channel_batch'}
 
 
+def test_batch_channel_last_page_stays_within_limit(client, monkeypatch):
+    entries = [{'id': f'{index:011d}', 'title': '测试视频'} for index in range(5002)]
+    pages = iter([
+        {'channel_name': '测试频道', 'entries': entries[:50], 'next_start': 51, 'has_more': True},
+        {'channel_name': '测试频道', 'entries': entries[4999:], 'next_start': 5050, 'has_more': True},
+    ])
+    monkeypatch.setattr(client.app.state.engine, 'inspect_channel_page',
+                        lambda *args, **kwargs: next(pages))
+    first = client.post('/api/batch-channel/scan', json={'url': '@sample'})
+    token = first.json()['token']
+    client.app.state.batch_channel_scans[token]['entries'] = entries[:4999]
+    response = client.post(f'/api/batch-channel/{token}/more').json()
+    assert response['entries'] == entries[4999:5000]
+    assert response['loaded'] == 5000
+    assert not response['has_more']
+
+
 def test_batch_channel_rejects_video_outside_scan(client, monkeypatch):
     monkeypatch.setattr(client.app.state.engine, 'inspect_channel_page', lambda *args, **kwargs: {
         'channel_name':'测试频道', 'entries':[{'id':'abcdefghijk','title':'第一条'}],
@@ -363,8 +380,8 @@ def test_login_rate_limit_and_cookie_flags(tmp_path):
     with TestClient(app, base_url='http://127.0.0.1:8765', headers={'X-Local-Request':'1'}) as browser:
         assert browser.post('/api/auth/login', json={'username':'keeper','password':'keeper'},
                             headers={'X-Local-Request':''}).status_code == 403
-        for _ in range(5):
-            assert browser.post('/api/auth/login', json={'username':'keeper','password':'wrong'}).status_code == 401
+        for username in ('中文账号', 'keeper', 'keeper', 'keeper', 'keeper'):
+            assert browser.post('/api/auth/login', json={'username':username,'password':'wrong'}).status_code == 401
         assert browser.post('/api/auth/login', json={'username':'keeper','password':'keeper'}).status_code == 429
     second = create_app(tmp_path / 'second-login', run_engine=False)
     with TestClient(second, base_url='http://127.0.0.1:8765', headers={'X-Local-Request':'1'}) as browser:
@@ -388,7 +405,7 @@ def test_cookie_import_enables_managed_file_and_retries_auth_failure(client):
     store = client.app.state.store
     channel = add(store, 1)
     store.finish_scan(channel, videos(1))
-    job = store.claim_job()
+    job = store.claim_next_job()
     store.update_job(job['id'],status='failed',error="Sign in to confirm you're not a bot")
     content = '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-3PSID\tsecret\n.example.com\tTRUE\t/\tTRUE\t0\tSID\tleak\n'
     response = client.post('/api/settings/cookies/import',json={'filename':'cookies.txt','content':content})
@@ -406,7 +423,7 @@ def test_cookie_import_enables_managed_file_and_retries_auth_failure(client):
 def test_rotated_cookies_stop_channel_scan_and_resume_after_import(store):
     channel = add(store, 1)
     store.finish_scan(channel, videos(1))
-    job = store.claim_job()
+    job = store.claim_next_job()
     raw = "WARNING: The provided YouTube account cookies are no longer valid. They have likely been rotated in the browser."
     engine = Engine(store)
     message = engine.safe_error(RuntimeError(raw), store.settings())
@@ -430,7 +447,7 @@ def test_cancel_retry_and_active_process_race(client):
     store = client.app.state.store
     channel = add(store, 1)
     store.finish_scan(channel, videos(1))
-    job = store.claim_job()
+    job = store.claim_next_job()
     engine = client.app.state.engine
     engine.active_jobs[('channel', job['id'])] = threading.Event()
     assert client.post(f"/api/jobs/{job['id']}/cancel").status_code == 200
@@ -504,7 +521,7 @@ def test_open_completed_job_folder_uses_stored_filepath(client, tmp_path, monkey
     store = client.app.state.store
     channel = add(store, 1)
     store.finish_scan(channel, videos(1))
-    job = store.claim_job()
+    job = store.claim_next_job()
     downloaded = tmp_path / '频道' / '视频.mp4'
     downloaded.parent.mkdir()
     downloaded.write_bytes(b'video')
@@ -522,7 +539,7 @@ def test_open_job_folder_rejects_missing_file(client, tmp_path):
     store = client.app.state.store
     channel = add(store, 1)
     store.finish_scan(channel, videos(1))
-    job = store.claim_job()
+    job = store.claim_next_job()
     store.update_job(job['id'], status='completed', filepath=str(tmp_path / 'missing.mp4'))
     assert client.post(f"/api/jobs/{job['id']}/open-folder").status_code == 404
 
@@ -549,7 +566,7 @@ def test_instance_lock(tmp_path):
 def test_real_subprocess_progress_and_final_file(store, tmp_path, monkeypatch):
     channel = add(store, 1)
     store.finish_scan(channel, videos(1))
-    job = store.claim_job()
+    job = store.claim_next_job()
     output = tmp_path / '视频.mp4'
     script = tmp_path / 'fake_downloader.py'
     script.write_text('import json\nfrom pathlib import Path\n'
@@ -577,17 +594,192 @@ def test_scanner_rejects_partial_response(store, tmp_path, monkeypatch):
     assert not store.channel(channel_id)['initialized']
 
 
-def test_scan_depth_passes_playlist_limit(store, monkeypatch):
+@pytest.mark.parametrize('initialized,full,depth,expected', [
+    (False, False, 50, None), (True, False, 50, '1:50'),
+    (True, False, 300, '1:300'), (True, True, 50, None), (True, False, 0, None),
+])
+def test_scan_depth_passes_playlist_limit(store, monkeypatch, initialized, full, depth, expected):
     engine = Engine(store)
     channel = store.channel(add(store))
+    channel.update(initialized=initialized, full_scan=full)
     captured = []
     def fail_spawn(args):
         captured.extend(args)
         raise RuntimeError('测试命令')
     monkeypatch.setattr(engine, 'spawn', fail_spawn)
     with pytest.raises(RuntimeError, match='测试命令'):
-        engine.scan_channel(channel, {**store.settings(), 'scan_depth':300})
-    assert captured[captured.index('--playlist-items') + 1] == '1:300'
+        engine.scan_channel(channel, {**store.settings(), 'scan_depth':depth})
+    if expected:
+        assert captured[captured.index('--playlist-items') + 1] == expected
+    else:
+        assert '--playlist-items' not in captured
+
+
+def test_scan_settings_upgrade_once_and_validate(client, tmp_path):
+    store = client.app.state.store
+    settings = store.settings()
+    assert (settings['concurrent_scans'], settings['scan_interval_seconds'],
+            settings['scan_depth'], settings['cooldown_minutes']) == (1, 15, 50, 15)
+    with store.connect() as db:
+        db.execute('UPDATE settings SET value=?', (json.dumps({'scan_depth': 0, 'paused': True}),))
+    migrated = Store(store.path).settings()
+    assert migrated['scan_depth'] == 50 and migrated['paused']
+    migrated.update(scan_depth=0, concurrent_scans=2, scan_interval_seconds=40, cooldown_minutes=10,
+                    output_dir=str(tmp_path), manual_output_dir=str(tmp_path))
+    assert client.put('/api/settings', json=migrated).status_code == 200
+    assert Store(store.path).settings() == migrated
+    for key, invalid in [('concurrent_scans', 3), ('scan_interval_seconds', 0), ('cooldown_minutes', 61)]:
+        assert client.put('/api/settings', json={**migrated, key: invalid}).status_code == 422
+
+
+def test_scan_all_is_atomic_and_progress_survives_restart(client, monkeypatch):
+    store = client.app.state.store
+    ids = store.add_channels([ChannelCreate(url=f'@scan{i}') for i in range(4)])
+    now = time.time()
+    monkeypatch.setattr(time, 'time', lambda: now)
+    assert client.post('/api/scan?full=true').json()['queued'] == 4
+    assert client.post('/api/scan').status_code == 409
+    first = store.claim_scan()
+    assert first['full_scan'] and first['id'] == ids[0]
+    now += 15
+    assert store.claim_scan() is None
+    store.finish_scan(ids[0], videos(1))
+    assert client.post(f'/api/channels/{ids[0]}/scan').status_code == 409
+    assert store.claim_scan()['id'] == ids[1]
+    store = Store(store.path)
+    store.recover()
+    assert store.claim_scan() is None
+    now += 15
+    assert store.claim_scan()['full_scan']
+    store.scan_error(ids[1], '测试失败')
+    store.remove_channel(ids[2])
+    status = client.get('/api/state').json()['scan']
+    assert (status['remaining'], status['done'], status['failed']) == (1, 2, 1)
+    now += 15
+    assert store.claim_scan()['id'] == ids[3]
+    store.finish_scan(ids[3], videos(1))
+    assert store.scan_status()['remaining'] == 0
+    assert client.post(f'/api/channels/{ids[0]}/scan').status_code == 200
+    now += 15
+    assert not store.claim_scan()['full_scan']
+
+
+def test_selected_scan_is_atomic_and_only_queues_checked_channels(client):
+    store = client.app.state.store
+    ids = store.add_channels([ChannelCreate(url=f'@pick{i}') for i in range(3)])
+    for cid in ids:
+        store.finish_scan(cid, videos(1))
+    for bad in [[], [ids[0], ids[0]], [0]]:
+        assert client.post('/api/scan-plans', json={'channel_ids':bad}).status_code == 422
+    assert client.post('/api/scan-plans', json={'channel_ids':[ids[0], 999]}).status_code == 409
+    assert store.scan_status()['remaining'] == 0
+    selected = [ids[0], ids[2]]
+    response = client.post('/api/scan-plans', json={'channel_ids':selected})
+    assert response.json() == {'queued': 2}
+    assert {c['id'] for c in store.channels() if c['full_scan']} == set(selected)
+    assert client.post('/api/scan-plans', json={'channel_ids':selected}).status_code == 409
+
+
+@pytest.mark.parametrize('timing,days', [('once', 0), ('daily', 1), ('weekly', 7)])
+def test_timed_scan_survives_restart_and_skips_missed_intervals(client, monkeypatch, timing, days):
+    store = client.app.state.store
+    ids = store.add_channels([ChannelCreate(url=f'@plan{i}') for i in range(2)])
+    for cid in ids:
+        store.finish_scan(cid, videos(1))
+    now = time.time()
+    monkeypatch.setattr(time, 'time', lambda: now)
+    start = now + 600
+    payload = dict(channel_ids=ids, timing=timing, start_at=start, full=False)
+    assert client.post('/api/scan-plans', json={**payload, 'start_at': now-1}).status_code == 422
+    plan_id = client.post('/api/scan-plans', json=payload).json()['id']
+    assert client.get('/api/state').json()['scan_plans'][0]['channel_ids'] == ids
+    store = Store(store.path)
+    store.recover()
+    assert store.claim_scan() is None
+    store.update_channel(ids[1], ChannelEdit(name='paused', interval_minutes=60, format='mp4',
+                                            resolution=720, enabled=False))
+    now = start + 2 * days * 86400 + 10
+    assert store.claim_scan({**store.settings(), 'paused': True}) is None
+    assert store.scan_plans()[0]['next_run'] == start
+    job = store.claim_scan()
+    assert job['id'] == ids[0] and not job['full_scan']
+    assert store.scan_status()['remaining'] == 1
+    if days:
+        assert store.scan_plans()[0]['next_run'] == start + 3 * days * 86400
+        # Advancing several days also expires the original 24-hour login.
+        assert client.post('/api/auth/login', json={'username':'keeper','password':'keeper'}).status_code == 200
+        assert client.delete(f'/api/scan-plans/{plan_id}').status_code == 200
+    assert store.scan_plans() == []
+    assert client.delete(f'/api/scan-plans/{plan_id}').status_code == 404
+    store.finish_scan(ids[0], videos(1))
+    now += 30
+    assert store.claim_scan() is None
+
+
+def test_overlapping_plans_defer_during_cooldown_and_merge(client, monkeypatch):
+    store = client.app.state.store
+    cid = add(store)
+    now = time.time()
+    monkeypatch.setattr(time, 'time', lambda: now)
+    for full in [False, True]:
+        response = client.post('/api/scan-plans', json=dict(channel_ids=[cid], timing='once',
+                                                         start_at=now+30, full=full))
+        assert response.status_code == 201
+    store.rate_limited(1)
+    now += 31
+    assert store.claim_scan() is None and len(store.scan_plans()) == 2
+    now += 30
+    assert store.claim_scan()['full_scan']
+    assert store.scan_status()['remaining'] == 1
+    assert store.scan_plans() == []
+
+
+def test_automatic_scans_share_spacing_and_concurrency(store, monkeypatch):
+    ids = store.add_channels([ChannelCreate(url=f'@scan{i}') for i in range(3)])
+    store.save_settings({**store.settings(), 'concurrent_scans': 2})
+    now = time.time()
+    monkeypatch.setattr(time, 'time', lambda: now)
+    assert store.claim_scan()['id'] == ids[0]
+    now += 14
+    assert store.claim_scan() is None
+    now += 1
+    assert store.claim_scan()['id'] == ids[1]
+    now += 15
+    assert store.claim_scan() is None
+    store.finish_scan(ids[0], videos(1))
+    assert store.claim_scan()['id'] == ids[2]
+
+
+def test_429_blocks_new_work_and_preserves_scan(client, monkeypatch):
+    store, engine = client.app.state.store, client.app.state.engine
+    channel = add(store)
+    store.request_scan(channel, full=True)
+    store.add_manual_job('12345678901', 'video', '', 'mp4', 720, 'downloads')
+    now = time.time()
+    monkeypatch.setattr(time, 'time', lambda: now)
+
+    def limited(*args):
+        engine.stop_event.set()
+        raise RuntimeError('HTTP Error 429: Too Many Requests')
+
+    monkeypatch.setattr(engine, 'scan_channel', limited)
+    engine.scan_loop()
+    assert not store.channel(channel)['scanning']
+    assert store.scan_status()['remaining'] == 1
+    assert store.cooldown_until() == now + 900
+    assert client.post('/api/scan').status_code == 429
+    assert client.post('/api/manual/inspect', json={'url':'https://youtu.be/abcdefghijk'}).status_code == 429
+    assert store.claim_next_job() is None and store.claim_scan() is None
+    assert store.rate_limited(15) == now + 900
+    store = Store(store.path)
+    store.recover()
+    for minutes in [30, 60, 60]:
+        now = store.cooldown_until()
+        assert store.rate_limited(15) == now + minutes * 60
+    now = store.cooldown_until() + 3600
+    assert store.claim_scan()['full_scan']
+    assert store.claim_next_job()['kind'] == 'manual'
+    assert store.rate_limited(15) == now + 900
 
 
 @pytest.mark.parametrize('loop', ['scan', 'download'])
@@ -720,6 +912,7 @@ def test_download_concurrency_limit(store, tmp_path, monkeypatch):
 
 
 def test_scheduler_end_to_end_with_fake_youtube(store, tmp_path, monkeypatch):
+    store.save_settings({**store.settings(), 'scan_interval_seconds': 1})
     channel = add(store)
     engine = Engine(store)
     snapshot = videos(1)

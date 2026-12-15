@@ -47,14 +47,25 @@
   <div class="content">
     <div id="connection-banner" class="banner danger" hidden>与服务的连接已断开。请检查服务状态，页面会自动重连。</div>
     <div id="dependency-banner" class="banner" hidden></div>
+    <div id="cooldown-banner" class="banner danger" role="status" hidden></div>
     <div id="default-auth-banner" class="banner danger" hidden>正在使用默认账号，请到 <button class="text-button" data-view="settings" type="button">偏好设置</button> 修改登录密码。</div>
     <section class="page" id="view-channels">
       <div class="page-heading">
         <h1>频道订阅</h1>
         <div class="toolbar">
-          <button class="button" id="scan-all"><svg class="icon" aria-hidden="true"><use href="#i-scan"/></svg>扫描全部</button>
+          <div class="scan-actions">
+            <button class="button" id="scan-all" disabled><svg class="icon" aria-hidden="true"><use href="#i-scan"/></svg>扫描全部</button>
+            <button class="button" id="full-scan" disabled title="选择频道、完整扫描或定时扫描" aria-label="批量扫描与定时计划" aria-haspopup="dialog">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+          </div>
           <button class="button primary" id="add-channel"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加频道</button>
         </div>
+      </div>
+      <button type="button" id="next-plan" class="text-button" hidden></button>
+      <div class="banner scan-progress" id="scan-progress" role="status" hidden>
+        <span id="scan-summary"></span>
+        <progress id="scan-meter" aria-label="本轮已处理频道数"></progress>
       </div>
       <div class="stats">
         <article class="stat channels"><span class="stat-icon"><svg class="icon" aria-hidden="true"><use href="#i-channels"/></svg></span><div>订阅频道<strong id="stat-channels">0</strong></div></article>
@@ -74,7 +85,6 @@
     </section>
     <section class="page" id="view-manual" hidden>
       <div class="page-heading"><div><h1>单条视频</h1><p>支持 YouTube 视频、Shorts 和分享短链接。</p></div></div>
-      <div id="manual-service-warning" class="banner danger" hidden>后台仍在运行旧版本。请重启本机 Channel Keeper 服务，然后刷新页面再解析视频。</div>
       <div class="panel manual-panel"><form id="manual-inspect-form"><label>视频链接<div class="path-input"><input name="url" type="url" required placeholder="粘贴视频或 Shorts 链接" autocomplete="off"><button class="button primary" type="submit" id="inspect-video">解析视频</button></div></label></form><p id="manual-error" class="inline-error" role="alert" hidden></p><div id="manual-preview" hidden><div class="manual-preview-heading"><span class="pill">已解析</span><h2 id="manual-title"></h2><p id="manual-meta" class="muted"></p><p id="manual-quality-notice" class="quality-notice" hidden></p></div><form id="manual-download-form"><div class="form-row"><label>视频画质<select name="resolution" required></select></label><label>文件格式<select name="format"><option value="mp4">MP4 · 通用视频</option><option value="mkv">MKV · 更多编码</option><option value="webm">WebM · 网页视频</option></select></label></div><p id="manual-destination" class="muted"></p><div class="form-footer"><span class="muted">下载会在后台进行，进度可在下载任务中查看。</span><button class="button primary" type="submit">加入下载队列</button></div></form></div></div>
     </section>
     <section class="page" id="view-batch" hidden>
@@ -117,13 +127,73 @@
           <label>失败重试次数<select name="retries"><option value="0">不自动重试</option><option value="1">1 次</option><option value="3">3 次（推荐）</option><option value="5">5 次</option><option value="10">10 次</option></select><small>首次失败等待 1 分钟，之后逐次增加，最长等待 1 小时。</small></label>
           <label>同时下载任务数<select name="concurrent_downloads"><option value="1">1 个（默认）</option><option value="2">2 个</option><option value="3">3 个</option><option value="4">4 个</option><option value="5">5 个（上限）</option></select><small>同时下载越多，占用的网络和磁盘资源越多。</small></label>
         </div>
-        <label>每次扫描视频数<select name="scan_depth"><option value="0">完整栏目（默认）</option><option value="50">最近 50 条</option><option value="100">最近 100 条</option><option value="300">最近 300 条</option><option value="1000">最近 1000 条</option><option value="5000">最近 5000 条</option></select><small>大频道可限制扫描数量。为避免漏掉更新，请选择「完整栏目」。</small></label>
+        <h2 class="setting-group">频道扫描</h2>
+        <label>日常扫描范围
+          <select name="scan_depth">
+            <option value="50">最近 50 条（默认）</option><option value="100">最近 100 条</option>
+            <option value="300">最近 300 条</option><option value="1000">最近 1000 条</option>
+            <option value="5000">最近 5000 条</option><option value="0">完整栏目</option>
+          </select>
+          <small>首次订阅会完整扫描并建立记录。定时扫描、立即扫描和扫描全部使用此范围。两次扫描间更新超过上限时可能漏掉视频，可通过「扫描全部」旁的箭头进行一次完整扫描。</small>
+        </label>
+        <div class="form-row">
+          <label>同时扫描频道数
+            <select name="concurrent_scans"><option value="1">1 个（默认）</option><option value="2">2 个</option></select>
+            <small>默认逐个扫描。选择 2 个时仍会错开启动。</small>
+          </label>
+          <label>启动间隔（秒）
+            <input name="scan_interval_seconds" type="number" min="1" max="600" required>
+            <small>默认 15 秒，可设 1–600 秒。相邻频道开始扫描的最短间隔。</small>
+          </label>
+        </div>
+        <label>限流后等待时间（分钟）
+          <input name="cooldown_minutes" type="number" min="1" max="60" required>
+          <small>默认 15 分钟，可设 1–60 分钟。收到 YouTube 429 后暂停启动扫描、解析和下载。恢复后一小时内再次限流，等待时间翻倍，最长 60 分钟。修改后从下次限流起生效。</small>
+        </label>
         <div class="form-footer"><span id="settings-dirty" class="muted"></span><button class="button primary" type="submit">保存设置</button></div>
       </form><aside><div class="panel diagnostics"><h2>运行环境</h2><p class="muted">检查基础组件是否可用，并更新项目管理的下载组件。</p><div id="diagnostics-list"></div><div id="runtime-check-result" class="runtime-check-result muted" aria-live="polite">尚未检查最新版本</div><div class="runtime-actions"><button id="check-runtime" class="button small" type="button">检查环境与更新</button><button id="upgrade-runtime" class="button small primary" type="button" hidden>升级可更新组件</button></div><p class="runtime-note">网页可升级 yt-dlp 与 YouTube EJS。Python、Node.js、FFmpeg 由 Windows 或 Ubuntu 管理，这里只检查版本与可用性。</p></div></aside></div>
       <form id="auth-form" class="panel account-panel"><div class="panel-heading"><h2>管理账号</h2><p>修改登录用户名或密码。</p></div><div class="form-row"><label>用户名<input name="username" autocomplete="username" minlength="3" maxlength="32" pattern="[A-Za-z0-9_.-]+" required></label><label>当前密码<input name="current_password" type="password" autocomplete="current-password" required></label></div><div class="form-row"><label>新密码 <span class="optional">至少 8 位；仅修改用户名时留空</span><input name="new_password" type="password" autocomplete="new-password" minlength="8" maxlength="256"></label><label>确认新密码<input name="confirm_password" type="password" autocomplete="new-password" maxlength="256"></label></div><p id="auth-error" class="inline-error" role="alert" hidden></p><div class="form-footer"><span class="muted">保存后需要用新账号重新登录。</span><button class="button primary" type="submit">更新账号</button></div></form>
     </section>
   </div>
 </main>
+<dialog id="full-scan-dialog" aria-labelledby="full-scan-title">
+  <form id="full-scan-form">
+    <div class="dialog-heading"><h2 id="full-scan-title">批量扫描</h2><button type="button" class="icon-button" data-close="full-scan-dialog" aria-label="关闭">×</button></div>
+    <div class="dialog-body">
+      <div class="target-label" id="targets-label">扫描范围</div>
+      <details id="scan-picker">
+        <summary aria-labelledby="targets-label scan-selection"><span id="scan-selection"></span></summary>
+        <div class="picker-tools">
+          <label><input type="checkbox" id="scan-select-all">全选启用频道</label>
+          <button type="button" class="text-button" id="scan-clear">清空</button>
+        </div>
+        <div id="scan-targets"></div>
+      </details>
+      <div class="form-row">
+        <label>扫描方式
+          <select name="scope"><option value="full">完整扫描</option><option value="recent">按日常范围扫描</option></select>
+        </label>
+        <label>执行时间
+          <select name="timing">
+            <option value="now">立即扫描</option><option value="once">定时一次</option>
+            <option value="daily">每天</option><option value="weekly">每周</option>
+          </select>
+        </label>
+      </div>
+      <label id="plan-start-field" hidden>首次执行时间
+        <input type="datetime-local" name="start_at" step="60">
+        <small>按当前设备时间设置。到点后依次扫描当时仍启用的所选频道，暂停或限流时顺延。</small>
+      </label>
+      <p class="muted" id="scan-explanation"></p>
+      <p id="plan-error" class="inline-error" role="alert" hidden></p>
+      <section id="saved-plans" hidden><h3>定时计划</h3><div id="plan-list"></div></section>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="button" data-close="full-scan-dialog">取消</button>
+      <button type="submit" class="button primary" id="submit-plan">开始完整扫描</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="channel-dialog">
   <form id="channel-form">
     <div class="dialog-heading"><div><h2 id="dialog-title">添加喜欢的频道</h2></div><button type="button" class="icon-button" data-close="channel-dialog" aria-label="关闭">×</button></div>

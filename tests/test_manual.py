@@ -59,7 +59,7 @@ def test_manual_inspect_queue_and_download_target(tmp_path, monkeypatch):
         store = app.state.store
         assert store.channels() == []
         assert len(client.get('/api/state').json()['manual_jobs']) == 1
-        job = store.claim_manual_job()
+        job = store.claim_next_job()
         assert job['id'] == job_id and job['output_dir'] == str(target)
         command = download_command(job, settings)
         assert command[command.index('--paths')+1] == str(target)

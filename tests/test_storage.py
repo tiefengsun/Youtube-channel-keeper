@@ -32,7 +32,7 @@ def test_channel_names_flow_from_queue_to_directory(tmp_path):
     store = Store(tmp_path / 'test.db')
     cid = store.add_channels([ChannelCreate(url='@sample',name='测试频道 BLUE TV',initial_count=1)])[0]
     store.finish_scan(cid,[{'id':'abcdefghijk','title':'视频'}])
-    job = store.claim_job()
+    job = store.claim_next_job()
     folder = channel_directory(tmp_path / 'downloads',job['channel_name'],job['channel_id'])
     assert folder.name == '测试频道 BLUE TV'
     (folder / 'video.mp4').write_bytes(b'video')

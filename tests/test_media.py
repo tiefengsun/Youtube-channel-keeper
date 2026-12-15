@@ -57,7 +57,7 @@ def test_real_download_and_conversion(fmt, media_server, tmp_path, monkeypatch):
     store = Store(tmp_path / 'test.db')
     cid = store.add_channels([ChannelCreate(url='@local-test',initial_count=1,format=fmt,resolution=360)])[0]
     store.finish_scan(cid,[{'id':'abcdefghijk','title':'本地真实媒体测试'}])
-    job = store.claim_job()
+    job = store.claim_next_job()
     result = Path(Engine(store).download(job,Settings(output_dir=str(tmp_path / '真实下载')).model_dump()))
     assert result.parent.name == '@local-test'
     assert result.suffix == '.' + fmt
@@ -87,7 +87,7 @@ def test_real_manual_download_uses_independent_folder(media_server, tmp_path, mo
     target = tmp_path / '手动保存'
     target.mkdir()
     job_id = store.add_manual_job('abcdefghijk', '手动视频', '作者', 'mp4', 144, str(target))
-    job = store.claim_manual_job()
+    job = store.claim_next_job()
     assert job['id'] == job_id
     result = Path(Engine(store).download(job, Settings(output_dir=str(tmp_path / '频道保存')).model_dump()))
     assert result.parent == target

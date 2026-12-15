@@ -163,6 +163,26 @@ def validate_schedule(mode, start_at):
             raise ValueError('指定运行时间不能超过一年')
 
 
+class SubscriptionScan(BaseModel):
+    channel_ids: list[int] = Field(min_length=1)
+    full: bool = True
+    timing: Literal['now', 'once', 'daily', 'weekly'] = 'now'
+    start_at: float | None = Field(default=None, allow_inf_nan=False)
+
+    @model_validator(mode='after')
+    def validate_request(self):
+        if min(self.channel_ids) < 1 or len(set(self.channel_ids)) != len(self.channel_ids):
+            raise ValueError('频道编号无效或重复')
+        if self.timing == 'now':
+            if self.start_at is not None:
+                raise ValueError('立即扫描无需设置时间')
+        elif self.start_at is None or self.start_at <= time.time():
+            raise ValueError('请选择未来的扫描时间')
+        else:
+            validate_schedule('scheduled', self.start_at)
+        return self
+
+
 class CookieImport(BaseModel):
     filename: str = Field(default='cookies.txt', max_length=255)
     content: str = Field(min_length=1, max_length=2_000_000)
@@ -175,7 +195,10 @@ class Settings(BaseModel):
     cookies_file: str = ''
     retries: int = Field(default=3, ge=0, le=10)
     concurrent_downloads: int = Field(default=1, ge=1, le=5)
-    scan_depth: int = Field(default=0, ge=0, le=5000)
+    scan_depth: int = Field(default=50, ge=0, le=5000)
+    concurrent_scans: int = Field(default=1, ge=1, le=2)
+    scan_interval_seconds: int = Field(default=15, ge=1, le=600)
+    cooldown_minutes: int = Field(default=15, ge=1, le=60)
     paused: bool = False
 
     @field_validator('output_dir', 'manual_output_dir')

@@ -5,6 +5,7 @@ const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 let state, editId = null, deleteId = null, channelFilter = 'all', jobFilter = 'all', settingsDirty = false, authDirty = false, inspectedVideo = null, runtimeReport = null, batchSession = null;
 let toastTimer, refreshBusy = false, restarting = false, lastChannels = '', lastJobs = '';
 const pendingChannels = new Set();
+let submittingScan = false;
 const batchSelected = new Set();
 let batchScanVersion = 0;
 const colors = [
@@ -25,7 +26,6 @@ async function api(path, method = 'GET', body, timeout = 20000) {
   if (!response.ok) {
     if (response.status === 401) { window.location.href = '/login'; throw new Error('请重新登录'); }
     let error = data.detail || '请求失败';
-    if (response.status === 405 && path.startsWith('/manual/')) error = '后台仍在运行旧版本，请重启 Channel Keeper 服务并刷新页面后重试。';
     if (Array.isArray(error)) error = error.map(x => x.msg.replace(/^Value error, /, '')).join('；');
     throw new Error(error);
   }
@@ -58,9 +58,47 @@ function showView(view) {
 function empty(title, description, action = '') {
   return `<div class="empty"><div class="empty-icon">${icon('channels')}</div><h2>${esc(title)}</h2><p>${esc(description)}</p>${action}</div>`;
 }
+function renderScanStatus() {
+  const scan = state.scan;
+  if (!scan) return;
+  const now = state.server_time;
+  const cooling = scan.cooldown_until > now;
+  const blocked = submittingScan || cooling || state.settings.paused || scan.remaining > 0 ||
+    !state.channels.some(c => c.enabled);
+  $('#scan-all').disabled = blocked;
+  $('#full-scan').disabled = !state.channels.some(c => c.enabled) && !state.scan_plans?.length;
+  renderPlans();
+  $('#scan-all').title = scan.remaining ? '本轮扫描结束后可再次提交' : '按日常范围扫描所有启用的频道';
+  $('#cooldown-banner').hidden = !cooling;
+  if (cooling) {
+    $('#cooldown-banner').textContent = `YouTube 限流（HTTP 429）。预计 ${timeText(scan.cooldown_until)} 结束等待，期间暂停启动新扫描、解析和下载。`;
+  }
+  const total = scan.done + scan.remaining;
+  const recent = scan.done && now - scan.last_finish < 15;
+  $('#scan-progress').hidden = !scan.remaining && !recent;
+  if (!scan.remaining && !recent) return;
+  const parts = [`已处理 ${scan.done} / ${total} 个频道`];
+  if (scan.failed) parts.push(`${scan.failed} 个失败`);
+  if (scan.running) parts.push(`${scan.running} 个正在扫描`);
+  if (!scan.remaining) parts.push('本轮结束');
+  else if (state.settings.paused) parts.push('调度已暂停');
+  else if (cooling) parts.push('等待限流解除');
+  else if (scan.remaining > scan.running) {
+    const wait = Math.ceil(scan.last_start + state.settings.scan_interval_seconds - now);
+    parts.push(`${scan.remaining - scan.running} 个排队中`);
+    if (wait > 0 && scan.running < state.settings.concurrent_scans) parts.push(`约 ${wait} 秒后继续`);
+  }
+  $('#scan-summary').textContent = parts.join(' · ');
+  $('#scan-meter').max = total;
+  $('#scan-meter').value = scan.done;
+}
+
 function renderChannels(force = false) {
+  renderScanStatus();
   const query = $('#channel-search').value.trim().toLowerCase();
-  const signature = JSON.stringify([state.channels, state.settings.paused, channelFilter, query, [...pendingChannels]]);
+  const cooling = state.scan?.cooldown_until > state.server_time;
+  const scanningAll = state.scan?.all_channels && state.scan.remaining > 0;
+  const signature = JSON.stringify([state.channels, state.settings.paused, cooling, scanningAll, channelFilter, query, [...pendingChannels]]);
   if (!force && signature === lastChannels) return;
   lastChannels = signature;
   const channels = state.channels.filter(c => (channelFilter === 'all' || (channelFilter === 'enabled' ? c.enabled : !c.enabled)) && `${c.name} ${c.url}`.toLowerCase().includes(query));
@@ -74,7 +112,11 @@ function renderChannels(force = false) {
   $('#channel-grid').innerHTML = channels.map(c => {
     const {bg,fg,initial} = channelVisual(c.id, c.name);
     const paused = !c.enabled || state.settings.paused;
-    const status = !c.enabled ? '已暂停' : state.settings.paused ? '全局已暂停' : c.scanning ? '正在扫描' : c.error ? '扫描异常' : c.initialized ? '自动监控中' : '等待首次扫描';
+    const queued = c.full_scan != null;
+    const full = !c.initialized || c.full_scan || !state.settings.scan_depth;
+    const status = !c.enabled ? '已暂停' : state.settings.paused ? '全局已暂停' :
+      c.scanning ? (full ? '完整扫描中' : '正在扫描') : queued ? '排队中' :
+      c.error ? '扫描异常' : c.initialized ? '自动监控中' : '等待首次扫描';
     const next = paused ? (c.scanning ? '本次扫描结束后暂停' : '恢复后继续扫描') : c.scanning ? '正在读取频道列表…' : c.error?.startsWith('Cookies 已失效') ? '等待重新导入 Cookies' : c.next_scan > Date.now() / 1000 ? `下次 ${timeText(c.next_scan)}` : '即将开始扫描';
     const monitorLabel = pendingChannels.has(c.id) ? '正在更新…' : c.enabled ? '暂停监控' : '开始监控';
     const unread = Number(c.unread_count) || 0;
@@ -103,7 +145,7 @@ function renderChannels(force = false) {
       </div>
       <div class="scan-time">
         <span>${c.last_scan ? '上次 ' + timeText(c.last_scan) : '等待首次扫描'}</span>
-        <span>${next}</span>
+        <span>${queued && !c.scanning && !paused ? (full ? '等待完整扫描' : '等待日常扫描') : next}</span>
       </div>
       ${c.error ? `<details class="card-error" data-error="${c.id}" ${expanded.has(String(c.id))?'open':''}><summary>查看扫描错误</summary><p>${esc(c.error)}</p></details>` : ''}
       <div class="card-bottom">
@@ -112,8 +154,8 @@ function renderChannels(force = false) {
           title="${c.enabled?'已开始的任务会继续完成':'开始监控并安排一次扫描'}" ${pendingChannels.has(c.id)?'disabled':''}>
           ${icon(c.enabled?'pause':'play')}${monitorLabel}
         </button>
-        <button class="button small scan-button" data-action="scan" data-id="${c.id}" ${c.scanning||paused?'disabled':''}>
-          ${icon('scan')}${c.scanning?'正在扫描':'立即扫描'}
+        <button class="button small scan-button" data-action="scan" data-id="${c.id}" ${c.scanning||queued||scanningAll||cooling||paused?'disabled':''}>
+          ${icon('scan')}${c.scanning?'正在扫描':queued?'排队中':'立即扫描'}
         </button>
       </div>
     </article>`;
@@ -155,9 +197,6 @@ function renderSettings() {
   $('#pause-scheduler').innerHTML = state.settings.paused ? icon('play') + '恢复调度' : icon('pause') + '暂停调度';
   $('#default-auth-banner').hidden = !state.auth?.must_change;
   if (!authDirty && state.auth) $('#auth-form').elements.username.value = state.auth.username;
-  const oldService = !Array.isArray(state.manual_jobs) || !state.settings.manual_output_dir;
-  $('#manual-service-warning').hidden = !oldService;
-  $('#inspect-video').disabled = oldService;
   $('#manual-destination').textContent = state.settings.manual_output_dir ? '保存位置：' + state.settings.manual_output_dir : '';
   renderBatchDestination();
   renderRuntimeReport();
@@ -345,7 +384,7 @@ $('#channel-grid').addEventListener('click', async e => {
   b.disabled = true;
   try { await api('/channels/' + id + '/scan','POST'); toast('已加入扫描计划'); await refresh(); }
   catch(e) { toast(e.message,true); }
-  finally { b.disabled = false; }
+  finally { renderChannels(true); }
 });
 $('#confirm-form').addEventListener('submit', async e => {
   e.preventDefault(); const button = $('button[type=submit]', e.currentTarget); button.disabled = true;
@@ -353,11 +392,142 @@ $('#confirm-form').addEventListener('submit', async e => {
   catch(e) { toast(e.message,true); }
   finally { button.disabled = false; }
 });
-$('#scan-all').addEventListener('click', async e => {
-  const b = e.currentTarget; b.disabled = true;
-  try { await api('/scan','POST'); toast('已安排扫描所有启用的频道'); await refresh(); }
-  catch(e) { toast(e.message,true); }
-  finally { b.disabled = false; }
+$('#scan-all').addEventListener('click', async () => {
+  if (!state || submittingScan) return;
+  submittingScan = true;
+  renderScanStatus();
+  try {
+    const result = await api('/scan', 'POST');
+    toast(`已安排 ${result.queued} 个频道扫描`);
+    await refresh();
+  } catch (error) { toast(error.message, true); }
+  finally { submittingScan = false; renderScanStatus(); }
+});
+
+const scanForm = $('#full-scan-form');
+const planDialog = $('#full-scan-dialog');
+const planLabels = {once:'定时一次', daily:'每天', weekly:'每周'};
+const planTime = timestamp => new Date(timestamp * 1000).toLocaleString('zh-CN', {
+  year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false
+});
+const targetName = c => `${c.name} · ${c.tab === 'shorts' ? 'Shorts' : '普通视频'}`;
+let savingPlan = false;
+
+function updatePlanForm() {
+  const boxes = $$('#scan-targets input');
+  const count = boxes.filter(box => box.checked).length;
+  const all = $('#scan-select-all');
+  all.checked = count > 0 && count === boxes.length;
+  all.indeterminate = count > 0 && !all.checked;
+  all.disabled = !boxes.length;
+  $('#scan-clear').disabled = !count;
+  $('#scan-selection').textContent = !boxes.length ? '暂无启用频道' : all.checked ?
+    `全部启用频道（${count} 个）` : `已选 ${count} / ${boxes.length} 个频道`;
+  const timed = scanForm.elements.timing.value !== 'now';
+  const full = scanForm.elements.scope.value === 'full';
+  const start = scanForm.elements.start_at;
+  $('#plan-start-field').hidden = !timed;
+  start.required = timed;
+  start.disabled = !timed;
+  const unavailable = state.settings.paused || state.scan.remaining || state.scan.cooldown_until > state.server_time;
+  const submit = $('#submit-plan');
+  submit.disabled = savingPlan || !count || (!timed && !!unavailable);
+  submit.textContent = savingPlan ? '正在提交…' : timed ? '保存定时计划' : full ? '开始完整扫描' : '开始扫描';
+  $('#scan-explanation').textContent = !timed && unavailable
+    ? '当前有扫描正在排队或调度已暂停，可先设置定时计划。'
+    : full ? '读取完整栏目，未记录的历史视频也可能加入下载队列。仍遵守扫描间隔和并发限制。'
+    : '使用偏好设置中的日常扫描范围。新订阅首次扫描会读取完整栏目。';
+}
+
+function renderPlans() {
+  const plans = state.scan_plans || [];
+  $('#next-plan').hidden = !plans.length;
+  if (plans.length) {
+    const next = plans[0];
+    const when = next.next_run <= state.server_time ? '已到时间，等待调度' : '下次 ' + planTime(next.next_run);
+    $('#next-plan').textContent = `定时计划（${plans.length}） · ${when} · 管理`;
+  }
+  if (!planDialog.open) return;
+  updatePlanForm();
+  $('#saved-plans').hidden = !plans.length;
+  const channels = new Map(state.channels.map(c => [c.id, c]));
+  const rows = plans.map(plan => {
+    const names = plan.channel_ids.map(id => channels.get(id)).filter(Boolean)
+      .map(c => targetName(c) + (c.enabled ? '' : '（已暂停）'));
+    return `<div class="plan-row">
+      <div>${planLabels[plan.timing]} · ${planTime(plan.next_run)} · ${plan.full ? '完整扫描' : '日常扫描'}
+        <details><summary>${names.length} 个频道</summary><small>${esc(names.join('、'))}</small></details>
+      </div>
+      <button class="button small" type="button" data-cancel-plan="${plan.id}">取消计划</button>
+    </div>`;
+  }).join('');
+  const list = $('#plan-list');
+  if (list.dataset.lastRows !== rows) {
+    list.innerHTML = rows;
+    list.dataset.lastRows = rows;
+  }
+}
+
+function openScanDialog() {
+  const channels = state.channels.filter(c => c.enabled);
+  scanForm.reset();
+  $('#scan-picker').open = false;
+  $('#plan-error').hidden = true;
+  $('#scan-targets').innerHTML = channels.map(c =>
+    `<label><input type="checkbox" value="${c.id}" checked>${esc(targetName(c))}</label>`).join('');
+  planDialog.showModal();
+  renderPlans();
+  $('.dialog-body', planDialog).scrollTop = 0;
+}
+$('#full-scan').addEventListener('click', openScanDialog);
+$('#next-plan').addEventListener('click', openScanDialog);
+$('#scan-clear').addEventListener('click', () => {
+  $$('#scan-targets input').forEach(box => box.checked = false);
+  updatePlanForm();
+});
+scanForm.addEventListener('change', e => {
+  if (e.target === scanForm.elements.timing && e.target.value !== 'now' && !scanForm.elements.start_at.value) {
+    scanForm.elements.start_at.value = localDatetime();
+  }
+  if (e.target === $('#scan-select-all')) {
+    $$('#scan-targets input').forEach(box => box.checked = e.target.checked);
+  }
+  $('#plan-error').hidden = true;
+  updatePlanForm();
+});
+function showPlanError(error) {
+  $('#plan-error').textContent = error.message;
+  $('#plan-error').hidden = false;
+  $('#plan-error').scrollIntoView({block:'nearest'});
+}
+scanForm.addEventListener('submit', async e => {
+  e.preventDefault();
+  if (savingPlan) return;
+  const ids = $$('#scan-targets input:checked').map(box => Number(box.value));
+  const timing = scanForm.elements.timing.value;
+  const full = scanForm.elements.scope.value === 'full';
+  const start = timing === 'now' ? null : new Date(scanForm.elements.start_at.value).getTime() / 1000;
+  if (!ids.length) return showPlanError(new Error('请选择频道'));
+  if (start !== null && !(start > Date.now() / 1000)) return showPlanError(new Error('请选择未来的执行时间'));
+  savingPlan = true;
+  updatePlanForm();
+  try {
+    await api('/scan-plans', 'POST', {channel_ids:ids, full, timing, start_at:start});
+    planDialog.close();
+    toast(start ? `已为 ${ids.length} 个频道保存定时计划` : `已安排 ${ids.length} 个频道扫描`);
+    await refresh();
+  } catch (error) { showPlanError(error); }
+  finally { savingPlan = false; updatePlanForm(); }
+});
+$('#plan-list').addEventListener('click', async e => {
+  const button = e.target.closest('[data-cancel-plan]');
+  if (!button || !confirm('确认取消此定时计划？已经排队的扫描会继续执行。')) return;
+  button.disabled = true;
+  try {
+    await api('/scan-plans/' + button.dataset.cancelPlan, 'DELETE');
+    await refresh();
+  } catch (error) { showPlanError(error); }
+  finally { button.disabled = false; }
 });
 $('#job-list').addEventListener('click', async e => {
   const card = e.target.closest('[data-job-read]');
@@ -483,7 +653,11 @@ $('#settings-form').addEventListener('submit', async e => {
   e.preventDefault(); if (!state) return;
   const f = e.currentTarget, b = $('button[type=submit]',f); b.disabled = true;
   try {
-    await api('/settings','PUT',{...state.settings,output_dir:f.elements.output_dir.value,manual_output_dir:f.elements.manual_output_dir.value,proxy:f.elements.proxy.value,cookies_file:f.elements.cookies_file.value,retries:Number(f.elements.retries.value),concurrent_downloads:Number(f.elements.concurrent_downloads.value),scan_depth:Number(f.elements.scan_depth.value)});
+    const settings = {...state.settings, ...Object.fromEntries(new FormData(f))};
+    for (const key of ['retries', 'concurrent_downloads', 'scan_depth', 'concurrent_scans', 'scan_interval_seconds', 'cooldown_minutes']) {
+      settings[key] = Number(settings[key]);
+    }
+    await api('/settings', 'PUT', settings);
     settingsDirty = false; $('#settings-dirty').textContent = ''; toast('设置已保存'); await refresh();
   } catch(e) { toast(e.message,true); }
   finally { b.disabled = false; }
@@ -518,9 +692,12 @@ $('#pause-scheduler').addEventListener('click', async e => {
 window.addEventListener('beforeunload', e => { if (settingsDirty || authDirty) { e.preventDefault(); e.returnValue = ''; } });
 $('#manual-inspect-form').addEventListener('submit', async e => {
   e.preventDefault(); const b = $('#inspect-video'); b.disabled = true; b.textContent = '正在解析…';
+  const input = e.currentTarget.elements.url;
+  const url = input.value.trim();
   $('#manual-error').hidden = true; $('#manual-preview').hidden = true; inspectedVideo = null;
   try {
-    const result = await api('/manual/inspect','POST',{url:e.currentTarget.elements.url.value.trim()},150000);
+    const result = await api('/manual/inspect','POST',{url},150000);
+    if (input.value.trim() !== url) return;
     inspectedVideo = result;
     $('#manual-title').textContent = result.title;
     const duration = result.duration ? ` · ${Math.floor(result.duration/60)} 分 ${Math.round(result.duration%60)} 秒` : '';
@@ -529,7 +706,12 @@ $('#manual-inspect-form').addEventListener('submit', async e => {
     $('#manual-quality-notice').hidden = !result.quality_notice;
     $('#manual-download-form').elements.resolution.innerHTML = result.qualities.map(height => `<option value="${height}">${height}p${height>=2160?' · 4K':height>=1440?' · 2K':height>=1080?' · 全高清':height>=720?' · 高清':''}</option>`).join('');
     $('#manual-preview').hidden = false;
-  } catch(error) { $('#manual-error').textContent = error.name === 'TimeoutError' ? '解析超时，请检查网络或代理' : error.message; $('#manual-error').hidden = false; }
+  } catch(error) {
+    if (input.value.trim() === url) {
+      $('#manual-error').textContent = error.name === 'TimeoutError' ? '解析超时，请检查网络或代理' : error.message;
+      $('#manual-error').hidden = false;
+    }
+  }
   finally { b.disabled = false; b.textContent = '解析视频'; }
 });
 $('#manual-inspect-form').elements.url.addEventListener('input', () => { inspectedVideo = null; $('#manual-preview').hidden = true; $('#manual-quality-notice').hidden = true; });
@@ -634,12 +816,18 @@ $('#batch-scan-form').elements.tab.addEventListener('change', () => {
 });
 $('#batch-load-more').addEventListener('click', async e => {
   if (!batchSession) return;
+  const session = batchSession;
   const button = e.currentTarget; button.disabled = true; button.textContent = '正在继续读取…';
   try {
-    const page = await api(`/batch-channel/${batchSession.token}/more`, 'POST', undefined, 200000);
-    batchSession.entries.push(...page.entries); batchSession.loaded = page.loaded; batchSession.has_more = page.has_more; batchSession.expires_at = page.expires_at;
+    const page = await api(`/batch-channel/${session.token}/more`, 'POST', undefined, 200000);
+    if (batchSession !== session) return;
+    session.entries.push(...page.entries);
+    session.loaded = page.loaded;
+    session.has_more = page.has_more;
     renderBatchVideos(); toast(page.entries.length ? `又加载了 ${page.entries.length} 条视频` : '没有更多可下载的视频');
-  } catch(error) { toast(error.name === 'TimeoutError' ? '继续读取超时，请稍后重试' : error.message, true); }
+  } catch(error) {
+    if (batchSession === session) toast(error.name === 'TimeoutError' ? '继续读取超时，请稍后重试' : error.message, true);
+  }
   finally { button.disabled = false; button.textContent = '继续加载 50 条'; }
 });
 $('#batch-video-list').addEventListener('change', e => {

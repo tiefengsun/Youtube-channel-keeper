@@ -24,6 +24,19 @@ def cookies_rotated(value):
     return 'provided youtube account cookies are no longer valid' in str(value).lower()
 
 
+def rate_limited(value):
+    return bool(re.search(r'\bHTTP(?: Error| status(?: code)?)?[: ]+429\b|\b429[: ]+Too Many Requests\b',
+                          str(value), re.IGNORECASE))
+
+
+def extraction_error(stderr, fallback):
+    detail = stderr.strip()
+    if rate_limited(detail):
+        return RuntimeError('YouTube 限流（HTTP 429），已暂停新请求')
+    prefix = 'The provided YouTube account cookies are no longer valid.\n' if cookies_rotated(detail) else ''
+    return RuntimeError(prefix + (detail[-1800:] or fallback))
+
+
 def youtube_challenge_failed(value):
     value = str(value).lower()
     return any(marker in value for marker in (
@@ -179,9 +192,7 @@ class Engine:
                 except subprocess.TimeoutExpired:
                     raise RuntimeError('解析视频超过 2 分钟，请检查网络或代理')
                 if process.returncode:
-                    detail = stderr.strip()
-                    prefix = 'The provided YouTube account cookies are no longer valid.\n' if cookies_rotated(detail) else ''
-                    raise RuntimeError(prefix + (detail[-1800:] or '视频信息解析失败'))
+                    raise extraction_error(stderr, '视频信息解析失败')
                 data = json.loads(stdout)
                 if data.get('id') != url.rsplit('=', 1)[-1]:
                     raise RuntimeError('返回的视频信息与链接不一致')
@@ -220,9 +231,7 @@ class Engine:
                 except subprocess.TimeoutExpired:
                     raise RuntimeError('频道视频列表解析超过 3 分钟，请检查网络或代理')
                 if process.returncode:
-                    detail = stderr.strip()
-                    prefix = 'The provided YouTube account cookies are no longer valid.\n' if cookies_rotated(detail) else ''
-                    raise RuntimeError(prefix + (detail[-1800:] or '频道视频列表解析失败'))
+                    raise extraction_error(stderr, '频道视频列表解析失败')
                 data = json.loads(stdout)
                 raw_entries = data.get('entries')
                 if not isinstance(raw_entries, list):
@@ -264,7 +273,7 @@ class Engine:
                     except subprocess.TimeoutExpired:
                         continue
                 if process.returncode:
-                    raise RuntimeError(stderr.strip() or '播放列表读取失败，未创建下载任务')
+                    raise extraction_error(stderr, '播放列表读取失败，未创建下载任务')
                 data = json.loads(stdout)
                 raw = data.get('entries')
                 if not isinstance(raw, list) or any(not isinstance(e, dict) for e in raw):
@@ -293,7 +302,7 @@ class Engine:
     def _scan_channel(self, channel, settings):
         args = base_command(settings) + ['--flat-playlist', '--dump-single-json',
             '--skip-download', '--no-lazy-playlist', '--abort-on-error']
-        if settings.get('scan_depth', 0):
+        if channel['initialized'] and not channel.get('full_scan') and settings.get('scan_depth', 0):
             args += ['--playlist-items', f"1:{settings['scan_depth']}"]
         args += ['--', channel['url'] + '/' + channel['tab']]
         process = self.spawn(args)
@@ -310,9 +319,7 @@ class Engine:
                 except subprocess.TimeoutExpired:
                     continue
             if process.returncode:
-                detail = stderr.strip()
-                prefix = 'The provided YouTube account cookies are no longer valid.\n' if cookies_rotated(detail) else ''
-                raise RuntimeError(prefix + (detail[-1800:] or 'yt-dlp 扫描失败'))
+                raise extraction_error(stderr, 'yt-dlp 扫描失败')
             data = json.loads(stdout)
             entries = data.get('entries')
             if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
@@ -333,19 +340,22 @@ class Engine:
                 with self.actions:
                     settings = self.store.settings()
                     if not settings['paused']:
-                        channel = self.store.claim_scan()
+                        channel = self.store.claim_scan(settings)
                 if channel:
                     entries, name = self.scan_channel(channel, settings)
                     with self.actions:
                         self.store.finish_scan(channel['id'], entries, name)
             except Interrupted:
                 if channel:
-                    self.store.scan_error(channel['id'], '服务已停止，稍后重试')
+                    self.store.release_scan(channel['id'])
             except Exception as exc:
                 log.warning('Channel scan failed: %s', self.safe_error(exc, settings))
                 if channel:
                     try:
-                        self.store.scan_error(channel['id'], self.safe_error(exc, settings))
+                        if rate_limited(exc):
+                            self.store.rate_limited(settings['cooldown_minutes'], channel['id'])
+                        else:
+                            self.store.scan_error(channel['id'], self.safe_error(exc, settings))
                     except Exception:
                         log.exception('Could not record channel scan failure')
             self.stop_event.wait(1)
@@ -377,7 +387,7 @@ class Engine:
             try:
                 return self._download(job, process_settings)
             except RuntimeError as exc:
-                if not media_forbidden(exc) or cookies_rotated(exc):
+                if rate_limited(exc) or not media_forbidden(exc) or cookies_rotated(exc):
                     raise
                 if self.stop_event.is_set():
                     raise Interrupted()
@@ -454,6 +464,8 @@ class Engine:
                     except (ValueError, TypeError, KeyError):
                         pass
                 else:
+                    if rate_limited(line):
+                        raise RuntimeError('YouTube 限流（HTTP 429），已暂停新请求')
                     if cookies_rotated(line):
                         rotated_warning = True
                     if youtube_challenge_failed(line):
@@ -508,13 +520,14 @@ class Engine:
                 if job:
                     try:
                         with self.actions:
+                            cooldown = self.store.rate_limited(settings['cooldown_minutes']) if rate_limited(exc) else 0
                             if (current := self.get_job(job)) and current['status'] == 'downloading':
                                 error = self.safe_error(exc, settings)
                                 invalid_cookies = error.startswith('Cookies 已失效')
                                 retry = not invalid_cookies and job['attempts'] <= settings['retries']
                                 self.update_job(job, status='retrying' if retry else 'failed',
                                     stage='等待自动重试' if retry else 'Cookies 已失效，等待重新导入' if invalid_cookies else '下载失败', speed='', eta='',
-                                    available_at=time.time() + min(3600, 60 * 2 ** (job['attempts'] - 1)),
+                                    available_at=max(cooldown, time.time() + min(3600, 60 * 2 ** (job['attempts'] - 1))),
                                     error=error)
                     except Exception:
                         log.exception('Could not record download failure')

@@ -5,6 +5,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
+import subprocess
 import threading
 import time
 import sys
@@ -69,10 +70,14 @@ def main():
     app.state.request_restart = request_restart
     server.run()
     if restart_requested.is_set():
-        # Uvicorn has closed its socket and the app lifespan has released the
-        # SQLite instance lock. Replace this process so Python reloads code.
+        # Uvicorn has closed its socket and released the app's instance lock.
         script = str(Path(__file__).resolve())
-        os.execv(sys.executable, [sys.executable, script, *sys.argv[1:]])
+        command = [sys.executable, script, *sys.argv[1:]]
+        if os.name == 'nt':
+            # Popen quotes arguments for Windows paths containing spaces.
+            subprocess.Popen(command, creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            os.execv(sys.executable, command)
 
 
 if __name__ == '__main__':

@@ -15,12 +15,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .engine import Engine, diagnostics
+from .engine import Engine, diagnostics, rate_limited
 from .file_actions import open_file_location
 from .filesystem import list_directories
 from .cookies import prepare_youtube_cookies, save_managed_cookies
 from .models import (BatchChannelDownload, BatchChannelScan, ChannelCreate, ChannelEdit,
-                     CookieImport, Settings, ManualInspect, ManualDownload)
+                     CookieImport, Settings, ManualInspect, ManualDownload, SubscriptionScan)
 from .pot_provider import PotProvider
 from .runtime_updates import check_runtime_environment, upgrade_runtime_components
 from .storage import safe_channel_name
@@ -210,6 +210,7 @@ def create_app(data_dir=None, run_engine=True):
     @app.get('/api/state')
     def state():
         return {'app_id': 'channel-keeper', 'instance_id': instance_id,
+                'scan': store.scan_status(), 'scan_plans': store.scan_plans(), 'server_time': time.time(),
                 'channels': store.channels(), 'jobs': store.jobs(),
                 'manual_jobs': store.manual_jobs(), 'stats': store.stats(),
                 'settings': store.settings(), 'diagnostics': diagnostics(), 'auth': store.auth_info()}
@@ -290,19 +291,47 @@ def create_app(data_dir=None, run_engine=True):
             store.remove_channel(channel_id)
         return {'ok': True}
 
+    def check_cooldown():
+        if store.cooldown_until() > time.time():
+            raise HTTPException(429, 'YouTube 限流保护中，请在等待结束后重试')
+
+    def enqueue_scan(channel_id, full):
+        with engine.actions:
+            check_cooldown()
+            if store.settings()['paused']:
+                raise HTTPException(409, '请先恢复调度')
+            if channel_id is not None and not require_channel(channel_id)['enabled']:
+                raise HTTPException(409, '请先启用频道')
+            count = store.request_scan(channel_id, full=full)
+            if count is None or (channel_id is not None and not count):
+                raise HTTPException(409, '已有扫描任务，请等待本轮完成')
+            return {'ok': True, 'queued': count}
+
     @app.post('/api/channels/{channel_id}/scan')
-    def scan_channel(channel_id: int):
-        c = require_channel(channel_id)
-        if not c['enabled'] or store.settings()['paused']:
-            raise HTTPException(409, '请先启用频道并恢复调度')
-        store.request_scan(channel_id)
-        return {'ok': True}
+    def scan_channel(channel_id: int, full: bool = False):
+        return enqueue_scan(channel_id, full)
 
     @app.post('/api/scan')
-    def scan_all():
-        if store.settings()['paused']:
-            raise HTTPException(409, '请先恢复调度')
-        store.request_scan()
+    def scan_all(full: bool = False):
+        return enqueue_scan(None, full)
+
+    @app.post('/api/scan-plans', status_code=201)
+    def submit_scan(data: SubscriptionScan):
+        with engine.actions:
+            if data.timing == 'now':
+                check_cooldown()
+                if store.settings()['paused']:
+                    raise HTTPException(409, '请先恢复调度')
+            try:
+                return store.submit_scan(data)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc))
+
+    @app.delete('/api/scan-plans/{plan_id}')
+    def cancel_scan_plan(plan_id: int):
+        with engine.actions:
+            if not store.cancel_scan_plan(plan_id):
+                raise HTTPException(404, '计划已执行或已取消')
         return {'ok': True}
 
     @app.put('/api/settings')
@@ -319,8 +348,15 @@ def create_app(data_dir=None, run_engine=True):
         store.save_settings(data.model_dump())
         return {'ok': True}
 
+    def inspection_error(exc, settings):
+        if rate_limited(exc):
+            store.rate_limited(settings['cooldown_minutes'])
+            return HTTPException(429, 'YouTube 限流（HTTP 429），请在等待结束后重新读取')
+        return HTTPException(400, engine.safe_error(exc, settings))
+
     @app.post('/api/manual/inspect')
     def inspect_manual_video(data: ManualInspect):
+        check_cooldown()
         if not inspect_slots.acquire(blocking=False):
             raise HTTPException(429, '已有 2 条视频正在解析，请稍后重试')
         settings = {}
@@ -329,7 +365,7 @@ def create_app(data_dir=None, run_engine=True):
                 settings = store.settings()
                 info = engine.inspect_video(data.url, settings)
             except Exception as exc:
-                raise HTTPException(400, engine.safe_error(exc, settings))
+                raise inspection_error(exc, settings)
         finally:
             inspect_slots.release()
         with engine.actions:
@@ -341,6 +377,7 @@ def create_app(data_dir=None, run_engine=True):
 
     @app.post('/api/batch-channel/scan')
     def scan_batch_channel(data: BatchChannelScan, request: Request):
+        check_cooldown()
         if not batch_scan_slots.acquire(blocking=False):
             raise HTTPException(429, '已有频道正在读取视频列表，请稍后重试')
         settings = {}
@@ -350,7 +387,7 @@ def create_app(data_dir=None, run_engine=True):
                 page = (engine.inspect_playlist(data.url, settings) if data.source == 'playlist'
                         else engine.inspect_channel_page(data.url, settings, tab=data.tab))
             except Exception as exc:
-                raise HTTPException(400, engine.safe_error(exc, settings))
+                raise inspection_error(exc, settings)
         finally:
             batch_scan_slots.release()
         with engine.actions:
@@ -366,37 +403,38 @@ def create_app(data_dir=None, run_engine=True):
 
     @app.post('/api/batch-channel/{token}/more')
     def load_more_batch_channel(token: str, request: Request):
-        with engine.actions:
-            prune_batch_scans()
-            scan = batch_channel_scans.get(token)
-            if not scan or scan['owner'] != batch_scan_owner(request):
-                raise HTTPException(404, '频道扫描结果已过期，请重新扫描')
-            if not scan['has_more'] or len(scan['entries']) >= 5000:
-                scan['has_more'] = False
-                return public_batch_scan(token, scan, [])
-            url, tab, start = scan['url'], scan['tab'], scan['next_start']
+        check_cooldown()
         if not batch_scan_slots.acquire(blocking=False):
             raise HTTPException(429, '已有频道正在读取视频列表，请稍后重试')
-        settings = {}
         try:
+            with engine.actions:
+                prune_batch_scans()
+                scan = batch_channel_scans.get(token)
+                if not scan or scan['owner'] != batch_scan_owner(request):
+                    raise HTTPException(404, '频道扫描结果已过期，请重新扫描')
+                if not scan['has_more'] or len(scan['entries']) >= 5000:
+                    scan['has_more'] = False
+                    return public_batch_scan(token, scan, [])
+                url, tab, start = scan['url'], scan['tab'], scan['next_start']
             settings = store.settings()
             try:
                 page = engine.inspect_channel_page(url, settings, start=start, tab=tab)
             except Exception as exc:
-                raise HTTPException(400, engine.safe_error(exc, settings))
+                raise inspection_error(exc, settings)
+            with engine.actions:
+                scan = batch_channel_scans.get(token)
+                if not scan or scan['owner'] != batch_scan_owner(request):
+                    raise HTTPException(404, '频道扫描结果已过期，请重新扫描')
+                known = {entry['id'] for entry in scan['entries']}
+                added = [entry for entry in page['entries'] if entry['id'] not in known]
+                added = added[:5000 - len(scan['entries'])]
+                scan['entries'].extend(added)
+                scan['next_start'] = page['next_start']
+                scan['has_more'] = page['has_more'] and len(scan['entries']) < 5000
+                scan['updated_at'] = time.time()
+                return public_batch_scan(token, scan, added)
         finally:
             batch_scan_slots.release()
-        with engine.actions:
-            scan = batch_channel_scans.get(token)
-            if not scan or scan['owner'] != batch_scan_owner(request):
-                raise HTTPException(404, '频道扫描结果已过期，请重新扫描')
-            known = {entry['id'] for entry in scan['entries']}
-            added = [entry for entry in page['entries'] if entry['id'] not in known]
-            scan['entries'].extend(added)
-            scan['next_start'] = page['next_start']
-            scan['has_more'] = page['has_more'] and len(scan['entries']) < 5000
-            scan['updated_at'] = time.time()
-            return public_batch_scan(token, scan, added)
 
     @app.post('/api/batch-channel/{token}/jobs', status_code=201)
     def add_batch_channel_jobs(token: str, data: BatchChannelDownload, request: Request):
