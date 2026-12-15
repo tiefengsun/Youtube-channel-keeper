@@ -7,7 +7,11 @@ let toastTimer, refreshBusy = false, restarting = false, lastChannels = '', last
 const pendingChannels = new Set();
 const batchSelected = new Set();
 let batchScanVersion = 0;
-const colors = [['#eaeedf','#748958'],['#f5e9df','#ae845f'],['#e6eef0','#72979b'],['#ede7f2','#9a81ac'],['#f0ebdb','#a48f57']];
+const colors = [
+  ['#e3ebff', '#3158cc'], ['#d8f5ef', '#087865'], ['#fce5d8', '#bd5324'],
+  ['#efe5ff', '#7842b8'], ['#ffe1ec', '#bc376d'], ['#dff3fc', '#096a94']
+];
+const icon = name => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 const statuses = {queued:'排队中',downloading:'下载中',retrying:'等待重试',completed:'已完成',failed:'下载失败',cancelled:'已取消'};
 
 function toast(message, error = false) {
@@ -42,12 +46,17 @@ function namedVisual(name) {
 }
 function showView(view) {
   $$('.page').forEach(el => el.hidden = el.id !== 'view-' + view);
-  $$('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.view === view));
-  $('#page-name').textContent = {channels:'频道订阅',manual:'单条视频',batch:'批量下载',downloads:'下载任务',settings:'偏好设置'}[view];
+  $$('.nav-item').forEach(el => {
+    const current = el.dataset.view === view;
+    if (current) el.setAttribute('aria-current', 'page');
+    else el.removeAttribute('aria-current');
+  });
+  document.title = $('#view-' + view + ' h1').textContent + ' · 频道收藏站';
+  window.scrollTo(0, 0);
   location.hash = view;
 }
 function empty(title, description, action = '') {
-  return `<div class="empty"><div class="empty-icon">▤</div><h2>${esc(title)}</h2><p>${esc(description)}</p>${action}</div>`;
+  return `<div class="empty"><div class="empty-icon">${icon('channels')}</div><h2>${esc(title)}</h2><p>${esc(description)}</p>${action}</div>`;
 }
 function renderChannels(force = false) {
   const query = $('#channel-search').value.trim().toLowerCase();
@@ -57,7 +66,7 @@ function renderChannels(force = false) {
   const channels = state.channels.filter(c => (channelFilter === 'all' || (channelFilter === 'enabled' ? c.enabled : !c.enabled)) && `${c.name} ${c.url}`.toLowerCase().includes(query));
   $('#channel-total').textContent = state.channels.length;
   if (!channels.length) {
-    $('#channel-grid').innerHTML = state.channels.length ? empty('没有找到匹配的频道','试试其他关键词，或切换上方的频道分类。') : empty('你的收藏，从一个频道开始','添加喜欢的 YouTube 创作者，设置好画质与扫描周期，新视频就会自动来到这里。','<button class="button primary" data-action="add">＋ 添加第一个频道</button>');
+    $('#channel-grid').innerHTML = state.channels.length ? empty('没有找到匹配的频道','试试其他关键词，或切换上方的频道分类。') : empty('还没有订阅频道','添加频道后，系统会按设定的周期扫描并下载新视频。','<button class="button primary" data-action="add">添加第一个频道</button>');
     return;
   }
   // Preserve expanded error panels while polling.
@@ -67,10 +76,47 @@ function renderChannels(force = false) {
     const paused = !c.enabled || state.settings.paused;
     const status = !c.enabled ? '已暂停' : state.settings.paused ? '全局已暂停' : c.scanning ? '正在扫描' : c.error ? '扫描异常' : c.initialized ? '自动监控中' : '等待首次扫描';
     const next = paused ? (c.scanning ? '本次扫描结束后暂停' : '恢复后继续扫描') : c.scanning ? '正在读取频道列表…' : c.error?.startsWith('Cookies 已失效') ? '等待重新导入 Cookies' : c.next_scan > Date.now() / 1000 ? `下次 ${timeText(c.next_scan)}` : '即将开始扫描';
-    const monitorButton = `<button class="button monitor-button ${c.enabled?'':'resume'}" data-action="monitor" data-id="${c.id}" data-enabled="${c.enabled?'0':'1'}" aria-label="${c.enabled?'暂停':'开始'}监控 ${esc(c.name)}" title="${c.enabled?'暂停后不再启动此频道的新扫描和下载，已开始的任务会继续完成':'开始监控并安排一次扫描；全局暂停时需先恢复调度'}" ${pendingChannels.has(c.id)?'disabled':''}>${pendingChannels.has(c.id)?'正在更新…':c.enabled?'Ⅱ 暂停监控':'▶ 开始监控'}</button>`;
+    const monitorLabel = pendingChannels.has(c.id) ? '正在更新…' : c.enabled ? '暂停监控' : '开始监控';
     const unread = Number(c.unread_count) || 0;
     const avatar = `<div class="avatar-wrap"><div class="avatar" style="--avatar-bg:${bg};--avatar-fg:${fg}">${esc(initial)}</div>${unread ? `<button class="unread-badge channel-unread" data-action="read-channel" data-id="${c.id}" aria-label="${esc(c.name)} 有 ${unread} 个新下载，点击标记为已读" title="${unread} 个新视频已下载，点击清除提醒">${unread > 99 ? '99+' : unread}</button>` : ''}</div>`;
-    return `<article class="channel-card"><div class="card-top">${avatar}<div class="card-identity"><h3 title="${esc(c.name)}">${esc(c.name)}</h3><a href="${esc(c.url)}" target="_blank" rel="noreferrer">${esc(c.url.replace('https://www.youtube.com/',''))} ↗</a></div><div class="card-actions"><button class="icon-button" data-action="edit" data-id="${c.id}" aria-label="编辑 ${esc(c.name)}" title="编辑频道">⋯</button><button class="icon-button" data-action="delete" data-id="${c.id}" aria-label="移除 ${esc(c.name)}" title="移除频道">×</button></div></div><div class="card-status"><span class="pill ${paused?'paused':c.error?'error':''}">● ${status}</span></div><div class="card-config"><span class="chip">${c.format.toUpperCase()}</span><span class="chip">${quality(c)}</span><span class="chip">每 ${intervalText(c.interval_minutes)}</span><span class="chip">${c.tab === 'shorts' ? 'Shorts' : 'Videos'}</span></div><div class="card-bottom"><div class="scan-time">${c.last_scan ? '上次 ' + timeText(c.last_scan) : '等待建立首次基线'}<br>${next}</div><button class="scan-button" data-action="scan" data-id="${c.id}" ${c.scanning||paused?'disabled':''}>↻ 立即扫描</button></div>${monitorButton}${c.error ? `<details class="card-error" data-error="${c.id}" ${expanded.has(String(c.id))?'open':''}><summary>查看扫描错误</summary><p>${esc(c.error)}</p></details>` : ''}</article>`;
+    const handle = c.url.replace('https://www.youtube.com/', '');
+    return `<article class="channel-card">
+      <div class="card-top">
+        ${avatar}
+        <div class="card-identity">
+          <h3 title="${esc(c.name)}">${esc(c.name)}</h3>
+          <a href="${esc(c.url)}" target="_blank" rel="noreferrer" title="${esc(c.url)}">${esc(handle)} ${icon('external')}</a>
+        </div>
+        <div class="card-actions">
+          <button class="icon-button" data-action="edit" data-id="${c.id}" aria-label="编辑 ${esc(c.name)}" title="编辑频道">${icon('edit')}</button>
+          <button class="icon-button" data-action="delete" data-id="${c.id}" aria-label="移除 ${esc(c.name)}" title="移除频道">${icon('delete')}</button>
+        </div>
+      </div>
+      <div class="card-status">
+        <span class="pill ${paused?'paused':c.error?'error':''}">${status}</span>
+        <span class="interval">${icon('clock')}每 ${intervalText(c.interval_minutes)}</span>
+      </div>
+      <div class="card-config">
+        <span class="chip">${c.tab === 'shorts' ? 'Shorts' : '普通视频'}</span>
+        <span class="chip">${c.format.toUpperCase()}</span>
+        <span class="chip">${quality(c)}</span>
+      </div>
+      <div class="scan-time">
+        <span>${c.last_scan ? '上次 ' + timeText(c.last_scan) : '等待首次扫描'}</span>
+        <span>${next}</span>
+      </div>
+      ${c.error ? `<details class="card-error" data-error="${c.id}" ${expanded.has(String(c.id))?'open':''}><summary>查看扫描错误</summary><p>${esc(c.error)}</p></details>` : ''}
+      <div class="card-bottom">
+        <button class="button small monitor-button ${c.enabled?'':'resume'}" data-action="monitor" data-id="${c.id}"
+          data-enabled="${c.enabled?'0':'1'}" aria-label="${monitorLabel} ${esc(c.name)}"
+          title="${c.enabled?'已开始的任务会继续完成':'开始监控并安排一次扫描'}" ${pendingChannels.has(c.id)?'disabled':''}>
+          ${icon(c.enabled?'pause':'play')}${monitorLabel}
+        </button>
+        <button class="button small scan-button" data-action="scan" data-id="${c.id}" ${c.scanning||paused?'disabled':''}>
+          ${icon('scan')}${c.scanning?'正在扫描':'立即扫描'}
+        </button>
+      </div>
+    </article>`;
   }).join('');
 }
 function renderJobs(force = false) {
@@ -80,7 +126,7 @@ function renderJobs(force = false) {
   const allJobs = [...state.jobs.map(j => ({...j,kind:'channel'})),...(state.manual_jobs||[]).map(j => ({...j,kind:'manual',channel_name:['channel_batch','playlist_batch'].includes(j.source_type)?j.uploader:'单条视频'}))].sort((a,b) => (b.status==='downloading') - (a.status==='downloading') || b.created_at - a.created_at);
   const clearable = allJobs.filter(j => ['completed','failed','cancelled'].includes(j.status)).length;
   $('#clear-jobs').disabled = clearable === 0;
-  $('#clear-jobs').textContent = clearable ? `清理记录（${clearable}）` : '清理记录';
+  $('#clear-jobs').textContent = '清理记录';
   const jobs = allJobs.filter(j => jobFilter === 'all' || (jobFilter === 'active' ? ['queued','retrying','downloading'].includes(j.status) : jobFilter === 'failed' ? ['failed','cancelled'].includes(j.status) : j.status === jobFilter));
   const expanded = new Set($$('#job-list details[open]').map(el => el.dataset.error));
   $('#job-list').innerHTML = jobs.length ? jobs.map(j => {
@@ -88,10 +134,10 @@ function renderJobs(force = false) {
     const path = j.kind === 'manual' ? `/manual/jobs/${j.id}` : `/jobs/${j.id}`;
     const source = j.kind === 'channel' ? channelVisual(j.channel_id, j.channel_name) : ['channel_batch','playlist_batch'].includes(j.source_type) ? namedVisual(j.channel_name) : null;
     const isUnread = j.status === 'completed' && Number(j.unread) === 1;
-    const sourceIcon = source ? `<div class="video-icon channel-source" style="--avatar-bg:${source.bg};--avatar-fg:${source.fg}">${esc(source.initial)}</div>` : `<div class="video-icon">${['mp3','m4a'].includes(j.format)?'♫':'▷'}</div>`;
+    const sourceIcon = source ? `<div class="video-icon channel-source" style="--avatar-bg:${source.bg};--avatar-fg:${source.fg}">${esc(source.initial)}</div>` : `<div class="video-icon">${icon(['mp3','m4a'].includes(j.format)?'audio':'play')}</div>`;
     const badge = isUnread ? '<button type="button" class="unread-badge job-unread" aria-label="新下载的视频，点击标记为已读" title="新下载，点击清除提醒"></button>' : '';
-    return `<article class="job-card"${isUnread ? ` data-kind="${j.kind}" data-job-read="${j.id}"` : ''}><div class="job-icon-wrap">${sourceIcon}${badge}</div><div><a class="job-title" href="https://www.youtube.com/watch?v=${esc(j.video_id)}" target="_blank" rel="noreferrer">${esc(j.title)}</a><div class="job-meta"><span>${esc(j.channel_name)}</span><span>${j.format.toUpperCase()} · ${quality(j)}</span><span>${timeText(j.created_at)}</span><span>已尝试 ${j.attempts} 次</span></div>${j.status === 'downloading' ? `<div class="progress"><span style="width:${j.progress}%"></span></div><div class="progress-label">${esc(j.stage)} · ${j.progress.toFixed(1)}% ${esc(j.speed)} ${j.eta?'· 剩余 '+esc(j.eta):''}</div>` : ''}${j.status === 'retrying' ? `<div class="progress-label">计划重试：${timeText(j.available_at)}</div>` : ''}${j.filepath ? `<div class="filepath">${esc(j.filepath)}</div>`:''}${j.error?`<details class="card-error" data-error="${j.kind}:${j.id}" ${expanded.has(`${j.kind}:${j.id}`)?'open':''}><summary>查看失败原因</summary><p>${esc(j.error)}</p></details>`:''}</div><div class="job-controls"><span class="pill ${j.status==='failed'?'error':j.status==='cancelled'?'paused':''}">${statuses[j.status]||esc(j.status)}</span>${active?`<button class="button small" data-job-action="cancel" data-kind="${j.kind}" data-id="${j.id}">取消</button>`:''}${['failed','cancelled','retrying'].includes(j.status)?`<button class="button small" data-job-action="retry" data-kind="${j.kind}" data-id="${j.id}">重试</button>`:''}${j.status==='completed'?`<button class="button small" data-job-action="open-folder" data-kind="${j.kind}" data-id="${j.id}">打开文件夹 ↗</button><a class="button small" href="/api${path}/file">获取文件 ↓</a>`:''}</div></article>`;
-  }).join('') : empty('这里暂时没有下载任务','频道发现新视频后会自动加入队列。默认首次扫描只建立记录；添加频道时也可以选择先下载最近几条。');
+    return `<article class="job-card"${isUnread ? ` data-kind="${j.kind}" data-job-read="${j.id}"` : ''}><div class="job-icon-wrap">${sourceIcon}${badge}</div><div><a class="job-title" href="https://www.youtube.com/watch?v=${esc(j.video_id)}" target="_blank" rel="noreferrer">${esc(j.title)}</a><div class="job-meta"><span>${esc(j.channel_name)}</span><span>${j.format.toUpperCase()} · ${quality(j)}</span><span>${timeText(j.created_at)}</span><span>已尝试 ${j.attempts} 次</span></div>${j.status === 'downloading' ? `<div class="progress"><span style="width:${j.progress}%"></span></div><div class="progress-label">${esc(j.stage)} · ${j.progress.toFixed(1)}% ${esc(j.speed)} ${j.eta?'· 剩余 '+esc(j.eta):''}</div>` : ''}${j.status === 'retrying' ? `<div class="progress-label">计划重试：${timeText(j.available_at)}</div>` : ''}${j.filepath ? `<div class="filepath">${esc(j.filepath)}</div>`:''}${j.error?`<details class="card-error" data-error="${j.kind}:${j.id}" ${expanded.has(`${j.kind}:${j.id}`)?'open':''}><summary>查看失败原因</summary><p>${esc(j.error)}</p></details>`:''}</div><div class="job-controls"><span class="pill ${j.status}">${statuses[j.status]||esc(j.status)}</span>${active?`<button class="button small" data-job-action="cancel" data-kind="${j.kind}" data-id="${j.id}">取消</button>`:''}${['failed','cancelled','retrying'].includes(j.status)?`<button class="button small" data-job-action="retry" data-kind="${j.kind}" data-id="${j.id}">重试</button>`:''}${j.status==='completed'?`<button class="button small" data-job-action="open-folder" data-kind="${j.kind}" data-id="${j.id}">${icon('folder')}打开文件夹</button><a class="button small" href="/api${path}/file">${icon('downloads')}获取文件</a>`:''}</div></article>`;
+  }).join('') : empty('暂无符合条件的任务','可在「单条视频」或「批量下载」中添加任务。');
 }
 function renderSettings() {
   if (!settingsDirty) {
@@ -106,7 +152,7 @@ function renderSettings() {
   const missing = rows.filter(([,value])=>!value).map(([name])=>name);
   $('#dependency-banner').hidden = !missing.length;
   $('#dependency-banner').textContent = '运行环境缺少：' + missing.join('、') + '。请按 README 安装后重启服务。';
-  $('#pause-scheduler').textContent = state.settings.paused ? '▶ 恢复调度' : 'Ⅱ 暂停调度';
+  $('#pause-scheduler').innerHTML = state.settings.paused ? icon('play') + '恢复调度' : icon('pause') + '暂停调度';
   $('#default-auth-banner').hidden = !state.auth?.must_change;
   if (!authDirty && state.auth) $('#auth-form').elements.username.value = state.auth.username;
   const oldService = !Array.isArray(state.manual_jobs) || !state.settings.manual_output_dir;
@@ -138,6 +184,7 @@ async function refresh() {
     state = await api('/state');
     $('#connection-banner').hidden = true;
     $('#connection-dot').classList.remove('offline');
+    $('#connection-dot').classList.toggle('paused', state.settings.paused);
     $('#connection').textContent = state.settings.paused ? '调度已暂停' : '服务运行中';
     $('#restart-service').disabled = false;
     $('#restart-service').title = state.instance_id ? '正常重启后台服务；未完成任务会在重启后恢复' : '当前后台尚不支持网页重启，请先手动重启一次';
@@ -156,7 +203,7 @@ $('#restart-service').addEventListener('click', async e => {
   if (!state?.instance_id) return toast('当前后台仍是旧版本，需要手动重启一次；之后就能使用此按钮。', true);
   if (restarting) return;
   const button = e.currentTarget, before = state.instance_id;
-  restarting = true; button.disabled = true; button.textContent = '↻ 正在重启…';
+  restarting = true; button.disabled = true; $('span', button).textContent = '正在重启…';
   $('#connection').textContent = '正在重启服务';
   try {
     try { await api('/restart', 'POST'); }
@@ -173,7 +220,7 @@ $('#restart-service').addEventListener('click', async e => {
     }
     throw new Error('重启尚未完成，请检查服务日志或启动窗口');
   } catch(error) { toast(error.message, true); }
-  finally { restarting = false; button.textContent = '↻ 重启服务'; await refresh(); }
+  finally { restarting = false; $('span', button).textContent = '重启服务'; await refresh(); }
 });
 $('#logout').addEventListener('click', async () => {
   try { await api('/auth/logout', 'POST'); }
@@ -188,7 +235,7 @@ function openChannel(id = null) {
   $('#enabled-field').hidden = id === null;
   form.elements.urls.required = id === null;
   form.elements.name.required = id !== null;
-  $('#dialog-title').textContent = id === null ? '添加喜欢的频道' : '编辑频道偏好';
+  $('#dialog-title').textContent = id === null ? '添加频道' : '编辑频道';
   $('#save-channel').textContent = id === null ? '添加并开始监控' : '保存频道设置';
   $('#schedule-keep-option').hidden = id === null;
   form.elements.schedule_mode.value = id === null ? 'now' : 'keep';
@@ -409,7 +456,7 @@ async function loadDirectories(path) {
     $('#directory-current').value = directoryState.current;
     $('#directory-up').disabled = !directoryState.parent;
     $('#directory-roots').innerHTML = directoryState.roots.map(root => `<button type="button" class="button small" data-root="${esc(root)}">${esc(root)}</button>`).join('');
-    list.innerHTML = directoryState.directories.length ? directoryState.directories.map(item => `<button type="button" class="directory-item" data-path="${esc(item.path)}"><span>▱</span>${esc(item.name)}</button>`).join('') : '<div class="muted directory-loading">这个目录下没有子目录</div>';
+    list.innerHTML = directoryState.directories.length ? directoryState.directories.map(item => `<button type="button" class="directory-item" data-path="${esc(item.path)}">${icon('folder')}${esc(item.name)}</button>`).join('') : '<div class="muted directory-loading">这个目录下没有子目录</div>';
     if (directoryState.truncated) list.insertAdjacentHTML('beforeend','<div class="muted directory-loading">仅显示前 500 个目录</div>');
   } catch(e) {
     directoryState = null; list.innerHTML = ''; error.textContent = e.message; error.hidden = false;
@@ -532,7 +579,9 @@ function syncBatchSource() {
   $('#batch-tab-field').hidden = playlist;
   form.elements.tab.disabled = playlist;
   $('#scan-batch-channel').textContent = playlist ? '读取播放列表' : '扫描频道';
-  $('#batch-source-note').textContent = playlist ? '粘贴频道中某个播放列表的分享链接，或带 list= 的视频链接。完整读取后可一键下载全部；大列表可能需要几分钟。已删除、私密占位和正在直播的视频会跳过。' : '首次读取所选栏目最近 50 条；内容很多时可继续加载，每次增加 50 条，最多保留 5000 条结果。';
+  $('#batch-source-note').textContent = playlist
+    ? '支持带 list= 的视频链接。读取完整列表可能需要几分钟，自动跳过不可用的视频。'
+    : '每次加载 50 条，最多保留 5000 条。';
   $('#batch-error').hidden = true; renderBatchDestination();
 }
 function renderBatchVideos() {
@@ -548,8 +597,9 @@ function renderBatchVideos() {
   $('#batch-selected-count').textContent = `已选 ${batchSelected.size} 条`;
   $('#enqueue-batch').disabled = !batchSelected.size;
   $('#enqueue-batch-all').hidden = !playlist;
+  $('#enqueue-batch').classList.toggle('primary', !playlist);
   $('#enqueue-batch-all').disabled = !batchSession.loaded;
-  $('#enqueue-batch-all').textContent = `下载全部 ${batchSession.loaded} 条视频 ↓`;
+  $('#enqueue-batch-all').textContent = `下载全部 ${batchSession.loaded} 条视频`;
   $('#batch-select-all').textContent = batchSession.loaded > 5000 ? '全选前 5000 条' : playlist ? '全选列表' : '全选已加载';
   $('#batch-load-more').hidden = !batchSession.has_more;
   const displayNote = matches.length > 200 ? `；当前显示前 200 条，请用标题筛选其余 ${matches.length - 200} 条` : '';
@@ -619,7 +669,7 @@ $('#batch-download-form').addEventListener('submit', async e => {
     const skipped = result.skipped ? `，${result.skipped} 条已在任务中并跳过` : '';
     toast(`已加入 ${result.added} 个下载任务${skipped}`); await refresh(); showView('downloads');
   } catch(error) { toast(error.message, true); }
-  finally { $('#enqueue-batch').textContent = '下载所选视频 ↓'; renderBatchVideos(); }
+  finally { $('#enqueue-batch').textContent = '下载所选视频'; renderBatchVideos(); }
 });
 window.addEventListener('hashchange', () => { const view = location.hash.slice(1); if (['channels','manual','batch','downloads','settings'].includes(view)) showView(view); });
 showView(['channels','manual','batch','downloads','settings'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'channels');
